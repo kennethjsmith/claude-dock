@@ -1,0 +1,158 @@
+import AppKit
+import CoreServices
+
+struct TermTab {
+    let windowID: Int32
+    let tabIndex: Int32
+    let frontmost: Bool
+    let selected: Bool
+    let tty: String
+    let title: String
+}
+
+/// Talks to Terminal.app with raw Apple Events (no AppleScript interpreter, which isn't safe off the
+/// main thread and is ~15x slower). Reads every tab's tty/title, and brings a tab forward.
+/// macOS tabs are separate windows under the hood, so each tab shows up as its own window.
+final class TerminalBridge {
+    static let bundleID = "com.apple.Terminal"
+    static let notAuthorized = -1743   // errAEEventNotPermitted
+
+    struct ScanResult {
+        var tabs: [TermTab]
+        var error: Int?
+    }
+
+    private let queue = DispatchQueue(label: "claude-dock.terminal", qos: .userInitiated)
+    private var permissionChecked = false
+
+    // MARK: Apple Event plumbing
+
+    private static func fcc(_ s: String) -> FourCharCode { s.utf8.reduce(0) { $0 << 8 | FourCharCode($1) } }
+
+    private static func spec(_ want: String, _ form: String, _ seld: NSAppleEventDescriptor,
+                             _ from: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        let r = NSAppleEventDescriptor.record()
+        r.setDescriptor(NSAppleEventDescriptor(typeCode: fcc(want)), forKeyword: fcc("want"))
+        r.setDescriptor(NSAppleEventDescriptor(enumCode: fcc(form)), forKeyword: fcc("form"))
+        r.setDescriptor(seld, forKeyword: fcc("seld"))
+        r.setDescriptor(from, forKeyword: fcc("from"))
+        return r.coerce(toDescriptorType: fcc("obj ")) ?? r
+    }
+
+    private static let every: NSAppleEventDescriptor = {
+        var all = fcc("all ")
+        return NSAppleEventDescriptor(descriptorType: fcc("abso"), bytes: &all, length: 4) ?? .null()
+    }()
+    private static let windows = spec("cwin", "indx", every, .null())
+    private static let tabs = spec("ttab", "indx", every, windows)
+
+    private static func prop(_ code: String, of obj: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        spec("prop", "prop", NSAppleEventDescriptor(typeCode: fcc(code)), obj)
+    }
+
+    private static func window(id: Int32) -> NSAppleEventDescriptor {
+        spec("cwin", "ID  ", NSAppleEventDescriptor(int32: id), .null())
+    }
+
+    private static var target: NSAppleEventDescriptor { NSAppleEventDescriptor(bundleIdentifier: bundleID) }
+
+    private static func event(_ cls: String, _ id: String) -> NSAppleEventDescriptor {
+        NSAppleEventDescriptor(eventClass: fcc(cls), eventID: fcc(id), targetDescriptor: target,
+                               returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+    }
+
+    private static func get(_ obj: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
+        let e = event("core", "getd")
+        e.setParam(obj, forKeyword: fcc("----"))
+        let reply = try e.sendEvent(options: [.waitForReply], timeout: 3)
+        return reply.paramDescriptor(forKeyword: fcc("----")) ?? .null()
+    }
+
+    private static func set(_ obj: NSAppleEventDescriptor, to value: NSAppleEventDescriptor) throws {
+        let e = event("core", "setd")
+        e.setParam(obj, forKeyword: fcc("----"))
+        e.setParam(value, forKeyword: fcc("data"))
+        _ = try e.sendEvent(options: [.waitForReply], timeout: 3)
+    }
+
+    private static func items(_ d: NSAppleEventDescriptor) -> [NSAppleEventDescriptor] {
+        guard d.descriptorType == fcc("list"), d.numberOfItems > 0 else { return [] }
+        return (1...d.numberOfItems).map { d.atIndex($0) ?? .null() }
+    }
+
+    private static func isMissing(_ d: NSAppleEventDescriptor) -> Bool {
+        d.descriptorType == fcc("null") || (d.descriptorType == fcc("type") && d.typeCodeValue == fcc("msng"))
+    }
+
+    // MARK: Public
+
+    /// Blocking; call off the main thread. The first call may show the "control Terminal" prompt.
+    func scan() -> ScanResult {
+        queue.sync {
+            if !permissionChecked {
+                let status = AEDeterminePermissionToAutomateTarget(Self.target.aeDesc, typeWildCard, typeWildCard, true)
+                if status == Self.notAuthorized { return ScanResult(tabs: [], error: Int(status)) }
+                if status == noErr { permissionChecked = true }
+            }
+            do {
+                let ids = Self.items(try Self.get(Self.prop("ID  ", of: Self.windows)))
+                let front = Self.items(try Self.get(Self.prop("pisf", of: Self.windows)))
+                let ttys = Self.items(try Self.get(Self.prop("ttty", of: Self.tabs)))
+                let titles = Self.items(try Self.get(Self.prop("titl", of: Self.tabs)))
+                let selected = Self.items(try Self.get(Self.prop("tbsl", of: Self.tabs)))
+                var out: [TermTab] = []
+                for w in 0..<min(ids.count, ttys.count) {
+                    guard !Self.isMissing(ids[w]) else { continue }   // e.g. Settings window
+                    let wt = Self.items(ttys[w])
+                    let wn = w < titles.count ? Self.items(titles[w]) : []
+                    let ws = w < selected.count ? Self.items(selected[w]) : []
+                    for t in 0..<wt.count {
+                        guard let tty = wt[t].stringValue else { continue }
+                        out.append(TermTab(windowID: ids[w].int32Value, tabIndex: Int32(t + 1),
+                                           frontmost: w < front.count && front[w].booleanValue,
+                                           selected: t < ws.count && ws[t].booleanValue,
+                                           tty: tty, title: t < wn.count ? wn[t].stringValue ?? "" : ""))
+                    }
+                }
+                return ScanResult(tabs: out, error: nil)
+            } catch {
+                let code = (error as NSError).code
+                if code == Self.notAuthorized { permissionChecked = false }
+                return ScanResult(tabs: [], error: code)
+            }
+        }
+    }
+
+    /// Bring the tab on this terminal device to the front, un-minimizing its window if needed.
+    func focus(tty: String) {
+        queue.async {
+            let tabs = self.scanUnlocked()
+            if let tab = tabs.first(where: { $0.tty == tty }) {
+                let win = Self.window(id: tab.windowID)
+                try? Self.set(Self.prop("pmnd", of: win), to: NSAppleEventDescriptor(boolean: false))
+                try? Self.set(Self.prop("tbsl", of: Self.spec("ttab", "indx", NSAppleEventDescriptor(int32: tab.tabIndex), win)),
+                              to: NSAppleEventDescriptor(boolean: true))
+                try? Self.set(Self.prop("pidx", of: win), to: NSAppleEventDescriptor(int32: 1))
+            }
+            _ = try? Self.event("misc", "actv").sendEvent(options: [.waitForReply], timeout: 3)
+        }
+    }
+
+    /// scan() for use inside the queue.
+    private func scanUnlocked() -> [TermTab] {
+        var result: [TermTab] = []
+        do {
+            let ids = Self.items(try Self.get(Self.prop("ID  ", of: Self.windows)))
+            let ttys = Self.items(try Self.get(Self.prop("ttty", of: Self.tabs)))
+            for w in 0..<min(ids.count, ttys.count) where !Self.isMissing(ids[w]) {
+                for (t, d) in Self.items(ttys[w]).enumerated() {
+                    if let tty = d.stringValue {
+                        result.append(TermTab(windowID: ids[w].int32Value, tabIndex: Int32(t + 1), frontmost: false,
+                                              selected: false, tty: tty, title: ""))
+                    }
+                }
+            }
+        } catch {}
+        return result
+    }
+}

@@ -1,0 +1,213 @@
+import AppKit
+import Combine
+
+/// Once a second: find every running claude, read hook events, Terminal tab titles and
+/// transcripts, and boil it all down to one status per tab.
+@MainActor
+final class SessionStore: ObservableObject {
+    @Published private(set) var sessions: [Session] = []
+    @Published private(set) var automationBlocked = false
+
+    /// Sessions that should peek out from the edge: flagged, and not the tab you're looking at.
+    var peekSessions: [Session] {
+        sessions.filter { $0.needsYou && !$0.isViewed }
+            .sorted { ($0.status.priority, $0.since) < ($1.status.priority, $1.since) }
+    }
+    var workingCount: Int { sessions.filter { $0.status == .working }.count }
+    var needsYouCount: Int { sessions.filter { $0.needsYou }.count }
+
+    private struct Track {
+        var status: Status = .idle
+        var statusTS: Double = 0
+        var since = Date()
+        var seen = true
+        var viewedSince: Date?
+        var lastTitleWorking: Bool?
+        var titleWorkingSince: Date?
+        var titleIdleSince: Date?
+        var titleDoneAt: Date?
+        var resolvedAsk: Double?
+        var sinceKnown = false
+    }
+
+    private struct Snap {
+        var ttys: [String: pid_t]
+        var hooks: [String: HookSession]
+        var interrupts: [String: Double]
+        var scan: TerminalBridge.ScanResult
+    }
+
+    private let terminal = TerminalBridge()
+    private let log = EventLog()
+    private let io = DispatchQueue(label: "claude-dock.io", qos: .utility)
+    private var tracks: [String: Track] = [:]
+    private var timer: Timer?
+    private var busy = false
+    private var firstPass = true
+
+    func start() {
+        tick()
+        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func focus(_ s: Session) {
+        if var tr = tracks[s.tty] {
+            tr.seen = true
+            tracks[s.tty] = tr
+        }
+        if let i = sessions.firstIndex(where: { $0.id == s.id }), !sessions[i].status.isAsk {
+            sessions[i].needsYou = false
+        }
+        terminal.focus(tty: s.tty)
+    }
+
+    private func tick() {
+        guard !busy else { return }
+        busy = true
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == TerminalBridge.bundleID
+        let running = !NSRunningApplication.runningApplications(withBundleIdentifier: TerminalBridge.bundleID).isEmpty
+        let log = self.log, terminal = self.terminal
+        io.async {
+            let ttys = ProcessScan.claudeTTYs()
+            log.poll()
+            let hooks = log.latestByTTY()
+            var interrupts: [String: Double] = [:]
+            for (tty, h) in hooks where ttys[tty] != nil && (h.pending != nil || h.activity == .working) {
+                if let path = h.transcript, let ts = TranscriptCheck.lastInterrupt(path: path) { interrupts[tty] = ts }
+            }
+            let scan = running && !ttys.isEmpty ? terminal.scan() : TerminalBridge.ScanResult(tabs: [], error: nil)
+            let snap = Snap(ttys: ttys, hooks: hooks, interrupts: interrupts, scan: scan)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.merge(snap, terminalFront: front)
+                    self.busy = false
+                }
+            }
+        }
+    }
+
+    private static func ttyNumber(_ tty: String) -> Int {
+        Int(tty.drop { !$0.isNumber }) ?? Int.max
+    }
+
+    private func merge(_ s: Snap, terminalFront: Bool) {
+        let now = Date()
+        automationBlocked = s.scan.error == TerminalBridge.notAuthorized
+        let tabByTTY = Dictionary(s.scan.tabs.map { ($0.tty, $0) }, uniquingKeysWith: { a, _ in a })
+        let order = s.ttys.keys.sorted { a, b in
+            let ta = tabByTTY[a], tb = tabByTTY[b]
+            // Window ids only ever go up, so this is roughly the order the tabs were opened in.
+            return (ta.map { Int($0.windowID) } ?? Int.max, ta.map { Int($0.tabIndex) } ?? 0, Self.ttyNumber(a))
+                < (tb.map { Int($0.windowID) } ?? Int.max, tb.map { Int($0.tabIndex) } ?? 0, Self.ttyNumber(b))
+        }
+
+        var out: [Session] = []
+        for tty in order {
+            let tab = tabByTTY[tty]
+            let hook = s.hooks[tty]
+            var tr = tracks[tty] ?? Track(sinceKnown: !firstPass)   // a claude that starts later: clock from now
+            let titleWorking: Bool? = tab.flatMap { TitleGlyph.working($0.title) }
+
+            if let w = titleWorking {
+                if w {
+                    tr.titleIdleSince = nil
+                    if tr.titleWorkingSince == nil { tr.titleWorkingSince = now }
+                    tr.titleDoneAt = nil
+                } else {
+                    tr.titleWorkingSince = nil
+                    if tr.titleIdleSince == nil { tr.titleIdleSince = now }
+                    if tr.lastTitleWorking == true { tr.titleDoneAt = now }
+                }
+                tr.lastTitleWorking = w
+            }
+
+            // An open ask stays up until Claude moves on. Two things no hook reports: you approved
+            // it (the title starts spinning again) or you rejected it / pressed Esc (transcript).
+            var pending = hook?.pending
+            var rejected = false
+            if let p = pending {
+                if tr.resolvedAsk == p.ts {
+                    pending = nil
+                } else if let i = s.interrupts[tty], i >= p.ts - 1 {
+                    tr.resolvedAsk = p.ts
+                    pending = nil
+                    rejected = true
+                } else if let ws = tr.titleWorkingSince, ws.timeIntervalSince1970 > p.ts + 1 {
+                    tr.resolvedAsk = p.ts
+                    pending = nil
+                }
+            }
+
+            var st = Status.idle
+            var detail = ""
+            var ts: Double?
+            if let p = pending {
+                (st, detail, ts) = (p.status, p.detail, p.ts)
+            } else if titleWorking == true {
+                st = .working
+                if let h = hook, h.activity == .working {
+                    detail = h.activityDetail
+                    ts = h.activityTS
+                } else {
+                    detail = "Working…"
+                }
+            } else if let h = hook, h.activityTS > 0 {
+                (st, detail, ts) = (h.activity, h.activityDetail, h.activityTS)
+                if h.activity == .working, titleWorking == false,
+                   let idle = tr.titleIdleSince, now.timeIntervalSince(idle) > 3 {
+                    // The title went idle but no Stop arrived: you pressed Esc, or hooks are lagging.
+                    if let i = s.interrupts[tty], i >= h.activityTS - 1 {
+                        (st, detail, ts) = (.idle, "Interrupted", i)
+                    } else {
+                        (st, detail, ts) = (.done, "Finished", idle.timeIntervalSince1970)
+                    }
+                }
+                if rejected { (st, detail) = (.idle, "You said no") }
+            } else if let d = tr.titleDoneAt {
+                (st, detail, ts) = (.done, "Finished", d.timeIntervalSince1970)
+            } else if rejected {
+                (st, detail) = (.idle, "You said no")
+            }
+
+            let changed = st != tr.status || (st.wantsAttention && (ts ?? 0) != tr.statusTS)
+            if changed {
+                tr.status = st
+                tr.statusTS = ts ?? 0
+                tr.since = min(now, ts.map { Date(timeIntervalSince1970: $0) } ?? now)
+                tr.sinceKnown = ts != nil || !firstPass
+                tr.seen = firstPass || !st.wantsAttention
+            }
+
+            let viewed = terminalFront && (tab?.frontmost ?? false) && (tab?.selected ?? false)
+            if viewed {
+                if tr.viewedSince == nil { tr.viewedSince = now }
+            } else {
+                tr.viewedSince = nil
+            }
+            if let vs = tr.viewedSince, now.timeIntervalSince(max(vs, tr.since)) >= 0.9 { tr.seen = true }
+
+            let needs = st.isAsk || (st.wantsAttention && !tr.seen)
+            let name = Self.pickName(tab.map { TitleGlyph.strip($0.title) } ?? "", hook, tty)
+            let shown = st == .done || st == .idle ? Fmt.firstLine(detail) : Fmt.singleLine(detail)
+            out.append(Session(tty: tty, number: out.count + 1, name: name, status: st, detail: shown,
+                               since: tr.since, needsYou: needs, isViewed: viewed, hooked: hook != nil,
+                               sinceKnown: tr.sinceKnown))
+            tracks[tty] = tr
+        }
+        tracks = tracks.filter { s.ttys[$0.key] != nil }
+        firstPass = false
+        if out != sessions { sessions = out }
+    }
+
+    private static func pickName(_ title: String, _ hook: HookSession?, _ tty: String) -> String {
+        if !title.isEmpty && title != "Claude Code" { return title }
+        if let t = hook?.title, !t.isEmpty { return t }
+        if let cwd = hook?.cwd { return (cwd as NSString).lastPathComponent }
+        if !title.isEmpty { return title }
+        return "Claude (\((tty as NSString).lastPathComponent))"
+    }
+}
