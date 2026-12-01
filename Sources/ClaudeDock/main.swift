@@ -12,6 +12,14 @@ if let i = arguments.firstIndex(of: "--focus"), i + 1 < arguments.count {
     RunLoop.main.run(until: Date().addingTimeInterval(1.5))
     exit(0)
 }
+if arguments.contains("--swipe-test") {
+    MainActor.assumeIsolated {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        NSApp.finishLaunching()
+        DevModes.swipeTest()
+    }
+    exit(0)
+}
 if arguments.contains("--unregister-login-item") {   // used by Uninstall.command
     try? SMAppService.mainApp.unregister()
     exit(0)

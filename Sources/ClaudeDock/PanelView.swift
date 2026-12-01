@@ -385,8 +385,20 @@ struct PeekTab: View {
     let skin: Skin
     let m: Metrics
     let t: Double
+    var closeAlpha: Double = 0
+    var overClose = false
 
     var body: some View {
+        tab.overlay(alignment: .trailing) {
+            if closeAlpha > 0 {
+                CloseButton(skin: skin, m: m, hot: overClose)
+                    .frame(width: m.peekClose)
+                    .opacity(closeAlpha)
+            }
+        }
+    }
+
+    @ViewBuilder private var tab: some View {
         let c = skin.status.color(s.status)
         let p = pulse(t, s)
         if m.retro {
@@ -449,28 +461,63 @@ struct PeekTab: View {
     }
 }
 
+/// The × on a hovered peek tab: a beveled pixel button on retro skins, a small round one on modern.
+struct CloseButton: View {
+    let skin: Skin
+    let m: Metrics
+    let hot: Bool
+
+    var body: some View {
+        if m.retro {
+            let px = m.px
+            ZStack {
+                (hot ? skin.frameTop : skin.frameBottom)
+                SpriteView(rows: Sprite.cross, color: skin.titleText, px: px)
+            }
+            .frame(width: 11 * px, height: 11 * px)
+            .overlay(Bevel(light: skin.bevelLight, dark: skin.bevelDark, width: px))
+        } else {
+            let fs = m.fs
+            ZStack {
+                Circle().fill(skin.frameBottom)
+                Circle().fill(skin.text.opacity(hot ? 0.28 : 0.12))
+                Circle().strokeBorder(skin.text.opacity(hot ? 0.6 : 0.3), lineWidth: 1)
+                Image(systemName: "xmark").font(.system(size: 9 * fs, weight: .bold)).foregroundStyle(skin.text)
+            }
+            .frame(width: 22 * fs, height: 22 * fs)
+        }
+    }
+}
+
 struct PeekStack: View {
     let items: [Session]
     let skin: Skin
     let m: Metrics
     let t: Double
+    var motion = PeekMotion()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: m.peekGap) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { i, s in
-                PeekTab(s: s, skin: skin, m: m, t: t)
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(items) { s in
+                PeekTab(s: s, skin: skin, m: m, t: t, closeAlpha: motion.closeAlpha(s.id, t),
+                        overClose: motion.hoverID == s.id && motion.overClose)
                     .frame(width: m.peekW, height: m.peekH)
-                    .offset(x: sway(i))
+                    .offset(x: x(s))
+                    .opacity(motion.opacity(s.id, t))
+                    // Each slot includes the gap below it; a dismissed tab's slot shrinks away.
+                    .frame(height: (m.peekH + m.peekGap) * motion.heightFactor(s.id, t), alignment: .top)
             }
         }
-        .padding(.vertical, m.peekPad)
+        .padding(.top, m.peekPad)
+        .padding(.bottom, m.peekPad - m.peekGap)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    /// Each tab slowly breathes in and out of the screen edge, a little out of step with the others.
-    private func sway(_ i: Int) -> CGFloat {
-        let v = 0.5 + 0.5 * sin(t * 1.3 + Double(i) * 1.1)
-        let x = -m.peekSway * CGFloat(v)
+    /// Each tab slowly breathes in and out of the screen edge, a little out of step with the others,
+    /// except while it's under the mouse or being swiped.
+    private func x(_ s: Session) -> CGFloat {
+        let v = 0.5 + 0.5 * sin(t * 1.3 + Double(s.number) * 1.1)
+        let x = -m.peekSway * CGFloat(v) * motion.swayWeight(s.id, t) + motion.offset(s.id, t, width: m.peekW)
         return m.retro ? (x / m.px).rounded() * m.px : x
     }
 }
@@ -504,8 +551,9 @@ struct PeekHost: View {
     var body: some View {
         let skin = prefs.skin
         let m = Metrics(skin: skin, large: prefs.large)
-        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !ui.peekVisible)) { tl in
-            PeekStack(items: store.peekSessions, skin: skin, m: m, t: tl.date.timeIntervalSinceReferenceDate)
+        TimelineView(.animation(minimumInterval: ui.motion.fast ? 1.0 / 60 : 1.0 / 24, paused: !ui.peekVisible)) { tl in
+            PeekStack(items: store.peekSessions, skin: skin, m: m, t: tl.date.timeIntervalSinceReferenceDate,
+                      motion: ui.motion)
         }
     }
 }

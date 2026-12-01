@@ -223,4 +223,5 @@ struct Metrics {
     var peekGap: CGFloat { retro ? 4 * px : 6 * fs }
     var peekPad: CGFloat { 10 }       // room for glow above/below/right
     var peekSway: CGFloat { retro ? 10 * px : 12 * fs }
+    var peekClose: CGFloat { retro ? 20 * px : 36 * fs }   // the × at the right end of a hovered tab
 }

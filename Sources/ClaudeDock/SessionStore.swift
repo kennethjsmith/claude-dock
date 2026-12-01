@@ -8,9 +8,9 @@ final class SessionStore: ObservableObject {
     @Published private(set) var sessions: [Session] = []
     @Published private(set) var automationBlocked = false
 
-    /// Sessions that should peek out from the edge: flagged, and not the tab you're looking at.
+    /// Sessions that should peek out from the edge: flagged, not dismissed, and not the tab you're looking at.
     var peekSessions: [Session] {
-        sessions.filter { $0.needsYou && !$0.isViewed }
+        sessions.filter { $0.needsYou && !$0.isViewed && !$0.quiet }
             .sorted { ($0.status.priority, $0.since) < ($1.status.priority, $1.since) }
     }
     var workingCount: Int { sessions.filter { $0.status == .working }.count }
@@ -28,6 +28,7 @@ final class SessionStore: ObservableObject {
         var titleDoneAt: Date?
         var resolvedAsk: Double?
         var sinceKnown = false
+        var quiet = false
     }
 
     private struct Snap {
@@ -44,6 +45,8 @@ final class SessionStore: ObservableObject {
     private var timer: Timer?
     private var busy = false
     private var firstPass = true
+    /// The last dismissal, for "Bring back": which tabs, and the status event each one was showing.
+    private var lastDismissed: [(tty: String, ts: Double)] = []
 
     func start() {
         tick()
@@ -63,6 +66,55 @@ final class SessionStore: ObservableObject {
             sessions[i].needsYou = false
         }
         terminal.focus(tty: s.tty)
+    }
+
+    /// Swiped away without going to the tab. A finished or failed turn counts as seen. An ask stops
+    /// peeking out but stays flagged in the panel until it's answered; a new ask peeks out again.
+    func dismiss(_ ids: [String]) {
+        var undo: [(tty: String, ts: Double)] = []
+        for id in ids {
+            guard var tr = tracks[id], let i = sessions.firstIndex(where: { $0.id == id }), sessions[i].needsYou else { continue }
+            if sessions[i].status.isAsk {
+                tr.quiet = true
+                sessions[i].quiet = true
+            } else {
+                tr.seen = true
+                sessions[i].needsYou = false
+            }
+            tracks[id] = tr
+            undo.append((id, tr.statusTS))
+        }
+        if !undo.isEmpty { lastDismissed = undo }
+    }
+
+    /// Dismissed sessions that are still showing the same thing they were dismissed for.
+    private var undoable: [Session] {
+        lastDismissed.compactMap { d in
+            guard let tr = tracks[d.tty], tr.statusTS == d.ts, tr.status.wantsAttention,
+                  tr.status.isAsk ? tr.quiet : tr.seen, let s = sessions.first(where: { $0.id == d.tty }) else { return nil }
+            return s
+        }
+    }
+
+    var undoLabel: String? {
+        let u = undoable
+        if u.count == 1 { return "Bring back \u{201C}\(u[0].name)\u{201D}" }
+        return u.count > 1 ? "Bring back \(u.count) dismissed" : nil
+    }
+
+    func undoDismiss() {
+        for s in undoable {
+            guard var tr = tracks[s.tty], let i = sessions.firstIndex(where: { $0.id == s.id }) else { continue }
+            if s.status.isAsk {
+                tr.quiet = false
+                sessions[i].quiet = false
+            } else {
+                tr.seen = false
+                sessions[i].needsYou = true
+            }
+            tracks[s.tty] = tr
+        }
+        lastDismissed = []
     }
 
     private func tick() {
@@ -180,6 +232,7 @@ final class SessionStore: ObservableObject {
                 tr.since = min(now, ts.map { Date(timeIntervalSince1970: $0) } ?? now)
                 tr.sinceKnown = ts != nil || !firstPass
                 tr.seen = firstPass || !st.wantsAttention
+                tr.quiet = false
             }
 
             let viewed = terminalFront && (tab?.frontmost ?? false) && (tab?.selected ?? false)
@@ -195,7 +248,7 @@ final class SessionStore: ObservableObject {
             let shown = st == .done || st == .idle ? Fmt.firstLine(detail) : Fmt.singleLine(detail)
             out.append(Session(tty: tty, number: out.count + 1, name: name, status: st, detail: shown,
                                since: tr.since, needsYou: needs, isViewed: viewed, hooked: hook != nil,
-                               sinceKnown: tr.sinceKnown))
+                               sinceKnown: tr.sinceKnown, quiet: tr.quiet && st.isAsk))
             tracks[tty] = tr
         }
         tracks = tracks.filter { s.ttys[$0.key] != nil }

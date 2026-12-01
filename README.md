@@ -24,6 +24,13 @@ keep moving: they breathe in and out of the edge, and the whole strip drifts slo
 | Working | Shows the current tool, e.g. `Bash: npm test` | (not flagged) |
 | Idle | Nothing going on | (not flagged) |
 
+**Dismissing without going to Terminal:** push a peek tab back into the edge. Drag it left with the
+mouse, or swipe left with two fingers on a trackpad. You can also click the **×** that appears when you
+hover over a tab, or right-click it. A short or sideways-only pull springs back. A dismissed "done" or
+"error" counts as seen. A dismissed approval, question or plan stops peeking but stays flagged in the
+panel until you answer it, and the next thing that needs you peeks out again. If you dismiss something
+by mistake, right-click and choose **Bring back**. **Dismiss all** is in the same menu.
+
 Right-click the panel (or use the ≡ / ⋯ button) for **Skin**, **Large size**, **Peek out when Claude needs you**,
 **Open at login**, and **Quit**.
 
@@ -115,6 +122,8 @@ swift build
 .build/debug/ClaudeDock --snapshot <dir>     # render every skin (panel + peek tabs) to PNGs
 .build/debug/ClaudeDock --snapshot <dir> --large
 .build/debug/ClaudeDock --focus /dev/ttys003 # bring that tab forward
+.build/debug/ClaudeDock --swipe-test         # its own dock: fakes drags, swipes and × clicks on
+                                             # whatever starts peeking, prints what's left each time
 ```
 
 ## Files
@@ -124,7 +133,8 @@ swift build
 - `Sources/ClaudeDock/SystemScan.swift`: claude processes, transcript interrupt check
 - `Sources/ClaudeDock/TerminalBridge.swift`: Apple Events to Terminal
 - `Sources/ClaudeDock/SessionStore.swift`: merges it all; attention/seen logic
-- `Sources/ClaudeDock/DockController.swift`: windows, edge reveal, peek strip, clicks, menu
+- `Sources/ClaudeDock/DockController.swift`: windows, edge reveal, peek strip, clicks, swipes, menu
+- `Sources/ClaudeDock/PeekMotion.swift`: hover, drag and dismiss animation timing for the peek tabs
 - `Sources/ClaudeDock/PanelView.swift`, `Pixel.swift`, `Skins.swift`: the looks
 - `scripts/build.sh`, `scripts/install-hooks.py`, `Install.command`, `Uninstall.command`
 

@@ -63,6 +63,8 @@ struct Session: Identifiable, Equatable {
     var hooked: Bool
     /// False when the state predates the app (no event time), so there's no honest clock to show.
     var sinceKnown = true
+    /// An ask you swiped away: it stops peeking out, but stays flagged in the panel until it's answered.
+    var quiet = false
 }
 
 enum Fmt {

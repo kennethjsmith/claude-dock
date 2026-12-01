@@ -8,6 +8,7 @@ final class DockUIState: ObservableObject {
     @Published var peekVisible = false
     @Published var hoveredID: String?
     @Published var maxRows = 30
+    @Published var motion = PeekMotion()
 }
 
 /// Borderless, never takes focus, floats over everything (full-screen apps included), on every Space.
@@ -66,6 +67,23 @@ final class DockController {
     private var menuOpen = false
     private var bag = Set<AnyCancellable>()
     private var monitor: Any?
+    private var grab: Grab?
+    /// After a tab is dragged into the edge, the pointer is sitting on the edge: don't treat that as
+    /// "open the panel" until it has moved away once.
+    private var suppressReveal = false
+
+    /// A peek tab held by the mouse (click or drag) or by two fingers on a trackpad.
+    private struct Grab {
+        let id: String
+        let swipe: Bool
+        var startX: CGFloat = 0
+        var onClose = false
+        var dx: CGFloat = 0
+        var dy: CGFloat = 0
+        var moved = false
+        var vertical = false
+        var samples: [(t: Double, dx: CGFloat)] = []
+    }
 
     init(store: SessionStore, prefs: Prefs) {
         self.store = store
@@ -108,7 +126,8 @@ final class DockController {
                 self?.lastInside = Date()
             }
         }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp,
+                                                             .rightMouseDown, .scrollWheel]) { [weak self] e in
             MainActor.assumeIsolated { () -> NSEvent? in
                 guard let self else { return e }
                 return self.handle(e)
@@ -131,6 +150,7 @@ final class DockController {
         let now = Date()
         // Touching the left edge (not while dragging something) reveals the panel, like the Dock.
         let atEdge = p.x <= sf.minX + 1 && p.y >= sf.minY && p.y <= sf.maxY && NSEvent.pressedMouseButtons == 0
+        if p.x > sf.minX + 2 { suppressReveal = false }
 
         if ui.panelVisible {
             if menuOpen || atEdge || panel.frame.insetBy(dx: -24, dy: -24).contains(p) {
@@ -144,7 +164,7 @@ final class DockController {
                 hovered = rows[i].id
             }
             if ui.hoveredID != hovered { ui.hoveredID = hovered }
-        } else if atEdge {
+        } else if atEdge && !suppressReveal && grab == nil {
             if edgeSince == nil { edgeSince = now }
             if let since = edgeSince, now.timeIntervalSince(since) >= 0.12 {
                 edgeSince = nil
@@ -153,41 +173,214 @@ final class DockController {
         } else {
             edgeSince = nil
         }
+        updatePeekMotion(p, now.timeIntervalSinceReferenceDate)
         updatePeek()
+    }
+
+    /// Finish animations (commit dismissals), forget tabs that went away by themselves, track hover.
+    private func updatePeekMotion(_ p: NSPoint, _ t: Double) {
+        var mo = ui.motion
+        let done = mo.finished(t)
+        if !done.out.isEmpty { store.dismiss(done.out) }
+        for id in done.out + done.back { mo.releases[id] = nil }
+        let items = store.peekSessions
+        let ids = Set(items.map(\.id))
+        for id in mo.releases.keys where !ids.contains(id) { mo.releases[id] = nil }
+        if let g = grab, !ids.contains(g.id) {
+            grab = nil
+            mo.dragID = nil
+        }
+        if grab == nil {
+            var hit: (s: Session, onClose: Bool)?
+            if ui.peekVisible && !ui.panelVisible && peek.frame.contains(p) {
+                hit = peekHit(CGPoint(x: p.x - peek.frame.minX, y: peek.frame.maxY - p.y), items, mo, t)
+            }
+            mo.hover(hit?.s.id, t)
+            mo.overClose = hit?.onClose ?? false
+        }
+        if mo != ui.motion { ui.motion = mo }
     }
 
     private func handle(_ e: NSEvent) -> NSEvent? {
         let m = metrics
+        // A drag that started on a peek tab keeps going wherever the pointer wanders.
+        if e.type == .leftMouseDragged || e.type == .leftMouseUp, let g = grab, !g.swipe {
+            e.type == .leftMouseDragged ? dragMoved(g, Self.screenX(e)) : dragEnded(g, Self.screenX(e))
+            return nil
+        }
+        if e.type == .scrollWheel, let g = grab, g.swipe {
+            swipe(e, nil)
+            return nil
+        }
         if e.window === panel {
-            if e.type == .rightMouseDown {
-                showMenu()
-                return nil
-            }
             let p = e.locationInWindow
             let y = panel.frame.height - p.y
-            if p.x >= m.pad, p.x <= panel.frame.width - m.pad, let i = m.rowIndex(atY: y), i < rows.count {
-                store.focus(rows[i])
+            var row: Session?
+            if p.x >= m.pad, p.x <= panel.frame.width - m.pad, let i = m.rowIndex(atY: y), i < rows.count { row = rows[i] }
+            switch e.type {
+            case .rightMouseDown:
+                showMenu(for: row)
+                return nil
+            case .leftMouseDown:
+                guard let row else { return e }
+                store.focus(row)
                 hide()
                 return nil
+            default:
+                return e
             }
-            return e
         }
-        if e.window === peek {
-            if e.type == .rightMouseDown {
-                showMenu(in: peek)
-                return nil
+        // Scroll events can come without a window; place those by where they happened on screen.
+        let loose = e.window == nil && e.type == .scrollWheel && peek.isVisible && peek.frame.contains(e.locationInWindow)
+        if e.window === peek || loose {
+            let t = now
+            let local = loose
+                ? CGPoint(x: e.locationInWindow.x - peek.frame.minX, y: peek.frame.maxY - e.locationInWindow.y)
+                : CGPoint(x: e.locationInWindow.x, y: peek.frame.height - e.locationInWindow.y)
+            let hit = peekHit(local, store.peekSessions, ui.motion, t)
+            switch e.type {
+            case .rightMouseDown:
+                showMenu(in: peek, for: hit?.s)
+            case .leftMouseDown:
+                if let hit { grab = Grab(id: hit.s.id, swipe: false, startX: Self.screenX(e), onClose: hit.onClose) }
+            case .scrollWheel:
+                swipe(e, hit?.s)
+            default:
+                return e
             }
-            let items = store.peekSessions
-            let y = peek.frame.height - e.locationInWindow.y - m.peekPad
-            if y >= 0 {
-                let i = Int(y / (m.peekH + m.peekGap))
-                if i < items.count {
-                    store.focus(items[i])
-                    return nil
-                }
-            }
+            return nil
         }
         return e
+    }
+
+    private var now: Double { Date().timeIntervalSinceReferenceDate }
+
+    /// Where a mouse event happened, in screen x.
+    private static func screenX(_ e: NSEvent) -> CGFloat {
+        guard let w = e.window else { return e.locationInWindow.x }   // window-less events are in screen coordinates
+        return w.frame.minX + e.locationInWindow.x
+    }
+
+    /// For `--swipe-test`.
+    var peekWindow: NSWindow { peek }
+
+    /// Each peek tab's slot, measured down from the top of the peek window; dismissed tabs' slots shrink.
+    private func peekSlots(_ items: [Session], _ mo: PeekMotion, _ t: Double) -> [(s: Session, top: CGFloat, f: CGFloat)] {
+        let m = metrics
+        var y = m.peekPad
+        return items.map { s in
+            let f = mo.heightFactor(s.id, t)
+            defer { y += (m.peekH + m.peekGap) * f }
+            return (s, y, f)
+        }
+    }
+
+    private func peekHit(_ local: CGPoint, _ items: [Session], _ mo: PeekMotion, _ t: Double) -> (s: Session, onClose: Bool)? {
+        let m = metrics
+        guard local.x >= 0, local.x <= m.peekW else { return nil }
+        for slot in peekSlots(items, mo, t) where mo.releases[slot.s.id] == nil {
+            if local.y >= slot.top && local.y < slot.top + m.peekH {
+                return (slot.s, local.x >= m.peekW - m.peekClose)
+            }
+        }
+        return nil
+    }
+
+    // MARK: Swiping tabs away
+
+    /// Pulling right only gives a little (it's attached to the edge); pulling left follows the pointer.
+    private func stretch(_ dx: CGFloat) -> CGFloat {
+        dx > 0 ? 10 * (1 - exp(-dx / 40)) : dx
+    }
+
+    private func dragMoved(_ g: Grab, _ x: CGFloat) {
+        var g = g
+        g.dx = x - g.startX
+        if !g.moved && abs(g.dx) < 4 {
+            grab = g
+            return
+        }
+        g.moved = true
+        g.samples = (g.samples + [(now, g.dx)]).suffix(8)
+        grab = g
+        var mo = ui.motion
+        mo.dragID = g.id
+        mo.dragX = stretch(g.dx)
+        ui.motion = mo
+    }
+
+    private func dragEnded(_ g: Grab, _ x: CGFloat) {
+        grab = nil
+        if !g.moved {
+            // A plain click: the × dismisses, anywhere else goes to the tab.
+            if g.onClose {
+                letGo(g.id, from: 0, out: true)
+            } else if let s = store.peekSessions.first(where: { $0.id == g.id }) {
+                store.focus(s)
+            }
+            return
+        }
+        suppressReveal = true
+        let atEdge = x <= (screen?.frame.minX ?? 0) + 2
+        letGo(g.id, from: stretch(g.dx), out: flung(g) || (atEdge && g.dx < -12))
+    }
+
+    /// Two-finger swipe on a trackpad (or Magic Mouse). Sideways only; momentum after lifting is ignored.
+    private func swipe(_ e: NSEvent, _ s: Session?) {
+        guard e.hasPreciseScrollingDeltas, e.momentumPhase.isEmpty else { return }
+        if e.phase.contains(.began) {
+            grab = s.map { Grab(id: $0.id, swipe: true) }
+            return
+        }
+        guard var g = grab, g.swipe else { return }
+        if e.phase.contains(.changed) {
+            // With natural scrolling the deltas already follow the fingers; otherwise flip them.
+            g.dx += e.isDirectionInvertedFromDevice ? e.scrollingDeltaX : -e.scrollingDeltaX
+            g.dy += abs(e.scrollingDeltaY)
+            if !g.moved && !g.vertical && abs(g.dx) + g.dy > 6 {
+                if abs(g.dx) >= g.dy { g.moved = true } else { g.vertical = true }
+            }
+            if g.moved {
+                g.samples = (g.samples + [(now, g.dx)]).suffix(8)
+                var mo = ui.motion
+                mo.dragID = g.id
+                mo.dragX = stretch(g.dx)
+                ui.motion = mo
+            }
+            grab = g
+        } else if e.phase.contains(.ended) || e.phase.contains(.cancelled) {
+            grab = nil
+            if g.moved { letGo(g.id, from: stretch(g.dx), out: e.phase.contains(.ended) && flung(g)) }
+        }
+    }
+
+    /// Far enough, or fast enough, toward the edge.
+    private func flung(_ g: Grab) -> Bool {
+        if g.dx < -metrics.peekW * 0.3 { return true }
+        let recent = g.samples.filter { now - $0.t < 0.1 }
+        guard let a = recent.first, let b = recent.last, b.t > a.t else { return false }
+        return g.dx < -12 && (b.dx - a.dx) / CGFloat(b.t - a.t) < -400
+    }
+
+    private func letGo(_ id: String, from: CGFloat, out: Bool) {
+        var mo = ui.motion
+        if mo.dragID == id {
+            mo.dragID = nil
+            mo.dragX = 0
+        }
+        mo.releases[id] = PeekMotion.Release(from: from, at: now, out: out)
+        ui.motion = mo
+    }
+
+    /// Slide the peek tabs that are showing off the edge; dismiss the rest straight away.
+    private func dismiss(_ ids: [String]) {
+        let peeking = Set(store.peekSessions.map(\.id))
+        if ui.peekVisible {
+            for id in ids where peeking.contains(id) { letGo(id, from: 0, out: true) }
+            store.dismiss(ids.filter { !peeking.contains($0) })
+        } else {
+            store.dismiss(ids)
+        }
     }
 
     // MARK: Showing and hiding
@@ -238,12 +431,13 @@ final class DockController {
     }
 
     /// The peek strip drifts slowly up and down so nothing sits still on screen long enough to burn in.
-    private func peekFrame(count: Int) -> NSRect {
+    private func peekFrame(_ items: [Session]) -> NSRect {
         guard let screen else { return .zero }
         let m = metrics
-        let h = CGFloat(count) * m.peekH + CGFloat(max(0, count - 1)) * m.peekGap + m.peekPad * 2
+        let t = now
+        let slots = peekSlots(items, ui.motion, t)
+        let h = max(m.peekPad * 2, slots.reduce(0) { $0 + (m.peekH + m.peekGap) * $1.f } - m.peekGap + m.peekPad * 2)
         let vf = screen.visibleFrame
-        let t = Date().timeIntervalSinceReferenceDate
         let drift = 0.65 * sin(t / 41) + 0.35 * sin(t / 97 + 1.3)
         let range = max(0, min(180, (vf.height - h) / 2 - 20))
         let y = (vf.midY - h / 2 + CGFloat(drift) * range).rounded()
@@ -253,7 +447,7 @@ final class DockController {
     private func updatePeek() {
         let items = store.peekSessions
         if prefs.peek && !ui.panelVisible && !items.isEmpty && screen != nil {
-            let f = peekFrame(count: items.count)
+            let f = peekFrame(items)
             if peek.frame != f { peek.setFrame(f, display: true) }
             if !peek.isVisible { peek.orderFrontRegardless() }
             if !ui.peekVisible { ui.peekVisible = true }
@@ -285,10 +479,29 @@ final class DockController {
 
     // MARK: Menu
 
-    private func showMenu(in window: NSWindow? = nil) {
+    private func showMenu(in window: NSWindow? = nil, for s: Session? = nil) {
         let win = window ?? panel
         guard let view = win.contentView else { return }
         let menu = NSMenu()
+        if let s {
+            menu.addItem(ActionItem("Show in Terminal") { [weak self] in
+                self?.store.focus(s)
+                self?.hide()
+            })
+            if s.needsYou && !s.quiet {
+                menu.addItem(ActionItem(s.status.isAsk ? "Dismiss (stays listed until answered)" : "Dismiss") { [weak self] in
+                    self?.dismiss([s.id])
+                })
+            }
+        }
+        let flagged = store.sessions.filter { $0.needsYou && !$0.quiet }
+        if flagged.count > 1 || (s == nil && !flagged.isEmpty) {
+            menu.addItem(ActionItem("Dismiss all (\(flagged.count))") { [weak self] in self?.dismiss(flagged.map(\.id)) })
+        }
+        if let label = store.undoLabel {
+            menu.addItem(ActionItem(label) { [weak self] in self?.store.undoDismiss() })
+        }
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
         let skins = NSMenu()
         skins.addItem(NSMenuItem.sectionHeader(title: "Retro"))
         for s in Skin.all where s.family == .retro {

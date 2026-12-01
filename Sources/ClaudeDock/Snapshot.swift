@@ -39,7 +39,8 @@ enum DevModes {
             let peekH = CGFloat(peekItems.count) * m.peekH + CGFloat(peekItems.count - 1) * m.peekGap + m.peekPad * 2
             let view = HStack(alignment: .top, spacing: 40) {
                 PanelBody(sessions: sessions, skin: skin, m: m, t: 0.9, now: now, hoveredID: sessions[4].id)
-                PeekStack(items: peekItems, skin: skin, m: m, t: 0.9)
+                PeekStack(items: peekItems, skin: skin, m: m, t: 0.9,
+                          motion: PeekMotion(hoverID: peekItems.first?.id, hoverAt: -1))
                     .frame(width: m.peekW + m.peekPad, height: peekH)
             }
             .padding(30)
@@ -69,5 +70,86 @@ enum DevModes {
             }
             if store.automationBlocked { print("  ! Terminal automation not allowed") }
         }
+    }
+
+    /// `ClaudeDock --swipe-test`: runs its own dock, waits for peek tabs, then feeds synthetic drags,
+    /// swipes and clicks through the app's event monitor and prints what's still peeking after each.
+    static func swipeTest() {
+        let store = SessionStore()
+        let dock = DockController(store: store, prefs: Prefs.shared)
+        store.start()
+        dock.start()
+        let w = dock.peekWindow
+        let m = Metrics(skin: Prefs.shared.skin, large: Prefs.shared.large)
+        func names() -> String { store.peekSessions.map(\.name).joined(separator: ", ") }
+        func tabY(_ i: Int) -> CGFloat { w.frame.height - (m.peekPad + CGFloat(i) * (m.peekH + m.peekGap) + m.peekH / 2) }
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ i: Int) {
+            NSApp.postEvent(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: tabY(i)), modifierFlags: [],
+                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                               context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!, atStart: false)
+        }
+        func scroll(_ phase: Int64, _ dx: Int32, _ i: Int) {
+            let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: dx, wheel3: 0)!
+            e.location = CGPoint(x: w.frame.minX + 150, y: (NSScreen.screens.first?.frame.maxY ?? 0) - (w.frame.minY + tabY(i)))
+            e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            e.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            e.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(dx))
+            e.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(w.windowNumber))
+            e.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(w.windowNumber))
+            if let ns = NSEvent(cgEvent: e) { NSApp.postEvent(ns, atStart: false) }
+        }
+        func wait(_ s: Double) {
+            let end = Date().addingTimeInterval(s)
+            while let e = NSApp.nextEvent(matching: .any, until: end, inMode: .default, dequeue: true) { NSApp.sendEvent(e) }
+        }
+
+        wait(3)
+        print("peeking:", names())
+        print("-- short drag (should spring back)")
+        mouse(.leftMouseDown, 150, 0)
+        for x in stride(from: 146, through: 134, by: -4) { wait(0.03); mouse(.leftMouseDragged, CGFloat(x), 0) }
+        wait(0.2)
+        mouse(.leftMouseUp, 134, 0)
+        wait(0.6)
+        print("peeking:", names())
+        print("-- drag into the edge")
+        mouse(.leftMouseDown, 150, 0)
+        for x in stride(from: 140, through: 0, by: -10) { wait(0.016); mouse(.leftMouseDragged, CGFloat(x), 0) }
+        mouse(.leftMouseUp, 0, 0)
+        wait(0.6)
+        print("peeking:", names(), "| undo:", store.undoLabel ?? "-")
+        print("-- vertical two-finger scroll and a rightward swipe (both should leave it alone)")
+        scroll(1, 0, 0)
+        for _ in 0..<10 {
+            wait(0.016)
+            let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 14, wheel2: 0, wheel3: 0)!
+            e.location = CGPoint(x: w.frame.minX + 150, y: (NSScreen.screens.first?.frame.maxY ?? 0) - (w.frame.minY + tabY(0)))
+            e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            e.setIntegerValueField(.scrollWheelEventScrollPhase, value: 2)
+            e.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: 14)
+            if let ns = NSEvent(cgEvent: e) { NSApp.postEvent(ns, atStart: false) }
+        }
+        scroll(4, 0, 0)
+        wait(0.4)
+        scroll(1, 0, 0)
+        for _ in 0..<10 { wait(0.016); scroll(2, -12, 0) }
+        scroll(4, 0, 0)
+        wait(0.6)
+        print("peeking:", names())
+        print("-- two-finger swipe")
+        scroll(1, 0, 0)
+        for _ in 0..<10 { wait(0.016); scroll(2, 12, 0) }
+        scroll(4, 0, 0)
+        wait(0.6)
+        print("peeking:", names())
+        print("-- click the ×")
+        mouse(.leftMouseDown, m.peekW - m.peekClose / 2, 0)
+        mouse(.leftMouseUp, m.peekW - m.peekClose / 2, 0)
+        wait(0.6)
+        print("peeking:", names(), "| undo:", store.undoLabel ?? "-")
+        print("still flagged in the panel:", store.sessions.filter(\.needsYou).map { "\($0.name) [\($0.status.rawValue)\($0.quiet ? ", hidden" : "")]" }.joined(separator: ", "))
+        store.undoDismiss()
+        wait(0.3)
+        print("after undo:", names())
     }
 }
