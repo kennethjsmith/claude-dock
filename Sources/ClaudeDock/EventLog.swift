@@ -138,16 +138,21 @@ struct HookSession {
 }
 
 /// Reads the per-session event files the hook writes, incrementally. Used on one queue only.
-final class EventLog {
+final class EventLog: @unchecked Sendable {
+    private let dir: URL
     private var offsets: [String: UInt64] = [:]
     private var partial: [String: Data] = [:]
     private(set) var sessions: [String: HookSession] = [:]
 
+    init(dir: URL = Paths.events) {
+        self.dir = dir
+    }
+
     func poll() {
         let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: Paths.events.path) else { return }
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
         for name in names where name.hasSuffix(".jsonl") {
-            let path = Paths.events.appendingPathComponent(name).path
+            let path = dir.appendingPathComponent(name).path
             guard let attrs = try? fm.attributesOfItem(atPath: path),
                   let size = (attrs[.size] as? NSNumber)?.uint64Value else { continue }
             var offset = offsets[path] ?? 0

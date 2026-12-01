@@ -1,0 +1,71 @@
+import Darwin
+import Testing
+import ClaudeProcess
+
+/// Finding claude processes and their terminals (shared by the app and the hook).
+struct ProcessTests {
+    typealias Info = ClaudeProcess.Info
+
+    @Test(arguments: [
+        ("claude", nil, true),                                                        // npm install
+        ("2.1.332", "/Users/a/.local/share/claude/versions/2.1.332", true),           // native installer
+        ("claude-wrap", "/opt/tools/bin/claude", true),
+        ("zsh", "/bin/zsh", false),
+        ("claude-dock-hook", "/Users/a/Applications/Claude Dock.app/Contents/MacOS/claude-dock-hook", false),
+        ("node", nil, false),
+    ] as [(String, String?, Bool)])
+    func recognizesClaude(name: String, path: String?, expected: Bool) {
+        #expect(ClaudeProcess.isClaude(name: name, path: { path }) == expected)
+    }
+
+    /// The bug: a claude started while the app runs is first seen as the shell that's about to become
+    /// it. Remembering "not claude" by pid alone hid that session for as long as it ran.
+    @Test func aShellThatBecomesClaudeShowsUp() {
+        var path = "/bin/zsh"
+        let scanner = ClaudeScanner(path: { _ in path }, ttyName: { "/dev/ttys\($0)" })
+        #expect(scanner.scan([Info(pid: 500, ppid: 400, tdev: 7, name: "zsh")]).isEmpty)
+        path = "/Users/a/.local/share/claude/versions/2.1.332"
+        #expect(scanner.scan([Info(pid: 500, ppid: 400, tdev: 7, name: "2.1.332")]) == ["/dev/ttys7": 500])
+    }
+
+    @Test func scannerKeepsTheOlderClaudePerTerminalAndSkipsDetachedOnes() {
+        var lookups = 0
+        let scanner = ClaudeScanner(path: { _ in lookups += 1; return "/x/claude/versions/2.1.332" },
+                                    ttyName: { "/dev/ttys\($0)" })
+        let procs = [Info(pid: 900, ppid: 800, tdev: 3, name: "2.1.332"),
+                     Info(pid: 800, ppid: 700, tdev: 3, name: "2.1.332"),
+                     Info(pid: 950, ppid: 1, tdev: -1, name: "2.1.332"),
+                     Info(pid: 960, ppid: 1, tdev: 4, name: "claude")]
+        #expect(scanner.scan(procs) == ["/dev/ttys3": 800, "/dev/ttys4": 960])
+        #expect(scanner.scan(procs) == ["/dev/ttys3": 800, "/dev/ttys4": 960])
+        #expect(lookups == 2)   // each process's path looked up once; "claude" never needs it
+    }
+
+    @Test func hookWalksUpToItsClaudeAndBorrowsTheTerminal() {
+        let tree: [pid_t: Info] = [
+            500: Info(pid: 500, ppid: 400, tdev: -1, name: "claude-dock-hook"),
+            400: Info(pid: 400, ppid: 300, tdev: -1, name: "sh"),
+            300: Info(pid: 300, ppid: 200, tdev: 3, name: "2.1.332"),
+            200: Info(pid: 200, ppid: 100, tdev: 3, name: "zsh"),
+            100: Info(pid: 100, ppid: 1, tdev: 3, name: "login"),
+        ]
+        let found = ClaudeProcess.claudeAbove(500, info: { tree[$0] },
+                                              path: { $0 == 300 ? "/x/claude/versions/2.1.332" : "/bin/\(tree[$0]!.name)" },
+                                              ttyName: { $0 == -1 ? nil : "/dev/ttys00\($0)" })
+        #expect(found.tty == "/dev/ttys003")
+        #expect(found.claude == 300)
+        let none = ClaudeProcess.claudeAbove(200, info: { tree[$0] }, path: { _ in "/bin/zsh" },
+                                             ttyName: { $0 == -1 ? nil : "/dev/ttys00\($0)" })
+        #expect(none.claude == nil)
+        #expect(none.tty == "/dev/ttys003")
+    }
+
+    @Test func readsRealProcesses() {
+        let me = ClaudeProcess.info(getpid())
+        #expect(me?.pid == getpid())
+        #expect(me?.ppid == getppid())
+        #expect(ClaudeProcess.all().contains { $0.pid == getpid() })
+        #expect(ClaudeProcess.path(getpid()) != nil)
+        #expect(ClaudeProcess.ttyName(-1) == nil)
+    }
+}

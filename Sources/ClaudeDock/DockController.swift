@@ -264,34 +264,15 @@ final class DockController {
     /// For `--swipe-test`.
     var peekWindow: NSWindow { peek }
 
-    /// Each peek tab's slot, measured down from the top of the peek window; dismissed tabs' slots shrink.
-    private func peekSlots(_ items: [Session], _ mo: PeekMotion, _ t: Double) -> [(s: Session, top: CGFloat, f: CGFloat)] {
-        let m = metrics
-        var y = m.peekPad
-        return items.map { s in
-            let f = mo.heightFactor(s.id, t)
-            defer { y += (m.peekH + m.peekGap) * f }
-            return (s, y, f)
-        }
-    }
-
     private func peekHit(_ local: CGPoint, _ items: [Session], _ mo: PeekMotion, _ t: Double) -> (s: Session, onClose: Bool)? {
-        let m = metrics
-        guard local.x >= 0, local.x <= m.peekW else { return nil }
-        for slot in peekSlots(items, mo, t) where mo.releases[slot.s.id] == nil {
-            if local.y >= slot.top && local.y < slot.top + m.peekH {
-                return (slot.s, local.x >= m.peekW - m.peekClose)
-            }
-        }
-        return nil
+        guard let hit = PeekLayout(m: metrics).hit(local, items.map(\.id), mo, t),
+              let s = items.first(where: { $0.id == hit.id }) else { return nil }
+        return (s, hit.onClose)
     }
 
     // MARK: Swiping tabs away
 
-    /// Pulling right only gives a little (it's attached to the edge); pulling left follows the pointer.
-    private func stretch(_ dx: CGFloat) -> CGFloat {
-        dx > 0 ? 10 * (1 - exp(-dx / 40)) : dx
-    }
+    private func stretch(_ dx: CGFloat) -> CGFloat { PeekMotion.stretch(dx) }
 
     private func dragMoved(_ g: Grab, _ x: CGFloat) {
         var g = g
@@ -354,12 +335,8 @@ final class DockController {
         }
     }
 
-    /// Far enough, or fast enough, toward the edge.
     private func flung(_ g: Grab) -> Bool {
-        if g.dx < -metrics.peekW * 0.3 { return true }
-        let recent = g.samples.filter { now - $0.t < 0.1 }
-        guard let a = recent.first, let b = recent.last, b.t > a.t else { return false }
-        return g.dx < -12 && (b.dx - a.dx) / CGFloat(b.t - a.t) < -400
+        PeekMotion.isFling(dx: g.dx, samples: g.samples, now: now, width: metrics.peekW)
     }
 
     private func letGo(_ id: String, from: CGFloat, out: Bool) {
@@ -435,8 +412,7 @@ final class DockController {
         guard let screen else { return .zero }
         let m = metrics
         let t = now
-        let slots = peekSlots(items, ui.motion, t)
-        let h = max(m.peekPad * 2, slots.reduce(0) { $0 + (m.peekH + m.peekGap) * $1.f } - m.peekGap + m.peekPad * 2)
+        let h = PeekLayout(m: m).height(items.map(\.id), ui.motion, t)
         let vf = screen.visibleFrame
         let drift = 0.65 * sin(t / 41) + 0.35 * sin(t / 97 + 1.3)
         let range = max(0, min(180, (vf.height - h) / 2 - 20))
@@ -516,6 +492,8 @@ final class DockController {
         menu.addItem(skinItem)
         menu.addItem(ActionItem("Large size", checked: prefs.large) { [weak self] in self?.prefs.large.toggle() })
         menu.addItem(ActionItem("Peek out when Claude needs you", checked: prefs.peek) { [weak self] in self?.prefs.peek.toggle() })
+        menu.addItem(soundMenu("Sound when Claude finishes", \.finishSound))
+        menu.addItem(soundMenu("Sound when Claude needs you", \.askSound))
         if Bundle.main.bundleIdentifier != nil {
             menu.addItem(ActionItem("Open at login", checked: LoginItem.isEnabled) { LoginItem.set(!LoginItem.isEnabled) })
         }
@@ -523,6 +501,34 @@ final class DockController {
         menu.addItem(ActionItem("Quit Claude Dock") { NSApp.terminate(nil) })
         let p = win.convertPoint(fromScreen: NSEvent.mouseLocation)
         menu.popUp(positioning: nil, at: view.convert(p, from: nil), in: view)
+    }
+
+    /// Off, your own sounds (~/Library/Sounds), macOS's alert sounds. Picking one plays it.
+    private func soundMenu(_ title: String, _ key: ReferenceWritableKeyPath<Prefs, String>) -> NSMenuItem {
+        let sub = NSMenu()
+        let current = prefs[keyPath: key]
+        sub.addItem(ActionItem("Off", checked: current.isEmpty) { [weak self] in self?.prefs[keyPath: key] = "" })
+        func add(_ header: String, _ names: [String]) {
+            guard !names.isEmpty else { return }
+            sub.addItem(.separator())
+            sub.addItem(.sectionHeader(title: header))
+            for n in names {
+                sub.addItem(ActionItem(n, checked: current == n) { [weak self] in
+                    self?.prefs[keyPath: key] = n
+                    Sounds.play(n)
+                })
+            }
+        }
+        let yours = Sounds.names(in: Sounds.userFolder)
+        add("Yours", yours)
+        add("macOS", Sounds.names(in: Sounds.systemFolder).filter { !yours.contains($0) })
+        sub.addItem(.separator())
+        let addOwn = ActionItem("Add your own…") { Sounds.revealUserFolder() }
+        addOwn.toolTip = "Opens ~/Library/Sounds. Sound files you put there (.aiff, .wav, .mp3, .m4a) show up in this menu."
+        sub.addItem(addOwn)
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.submenu = sub
+        return item
     }
 
     static func openAutomationSettings() {

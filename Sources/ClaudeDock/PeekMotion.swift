@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 /// Gesture and animation state for the peek tabs: which tab the mouse is over, a drag or two-finger
 /// swipe in progress, and tabs springing back or sliding off the edge. It's all plain time math, so
@@ -75,6 +76,58 @@ struct PeekMotion: Equatable {
             if !r.out, t - r.at >= Self.slide { back.append(id) }
         }
         return (out, back)
+    }
+}
+
+extension PeekMotion {
+    /// Pulling right only gives a little (the tab is attached to the edge); pulling left follows the pointer.
+    static func stretch(_ dx: CGFloat) -> CGFloat {
+        dx > 0 ? 10 * (1 - exp(-dx / 40)) : dx
+    }
+
+    /// Let go far enough (30% of the tab), or fast enough (400 pt/s over the last 0.1 s), toward the edge.
+    static func isFling(dx: CGFloat, samples: [(t: Double, dx: CGFloat)], now: Double, width: CGFloat) -> Bool {
+        if dx < -width * 0.3 { return true }
+        let recent = samples.filter { now - $0.t < 0.1 }
+        guard let a = recent.first, let b = recent.last, b.t > a.t else { return false }
+        return dx < -12 && (b.dx - a.dx) / CGFloat(b.t - a.t) < -400
+    }
+}
+
+/// Where each peek tab sits in the peek window (measured down from its top), and what's under a point.
+/// Shared by the window sizing and hit-testing so they match what's drawn.
+struct PeekLayout {
+    let m: Metrics
+
+    struct Slot: Equatable {
+        var id: String
+        var top: CGFloat
+        var f: CGFloat   // 1 = full slot; shrinks to 0 while a dismissed tab's gap closes
+    }
+
+    func slots(_ ids: [String], _ mo: PeekMotion, _ t: Double) -> [Slot] {
+        var y = m.peekPad
+        return ids.map { id in
+            let f = mo.heightFactor(id, t)
+            defer { y += (m.peekH + m.peekGap) * f }
+            return Slot(id: id, top: y, f: f)
+        }
+    }
+
+    func height(_ ids: [String], _ mo: PeekMotion, _ t: Double) -> CGFloat {
+        let rows = slots(ids, mo, t).reduce(0) { $0 + (m.peekH + m.peekGap) * $1.f }
+        return max(m.peekPad * 2, rows - m.peekGap + m.peekPad * 2)
+    }
+
+    /// The tab under a point, and whether the point is on its × (the right end). Tabs already let go don't count.
+    func hit(_ p: CGPoint, _ ids: [String], _ mo: PeekMotion, _ t: Double) -> (id: String, onClose: Bool)? {
+        guard p.x >= 0, p.x <= m.peekW else { return nil }
+        for slot in slots(ids, mo, t) where mo.releases[slot.id] == nil {
+            if p.y >= slot.top && p.y < slot.top + m.peekH {
+                return (slot.id, p.x >= m.peekW - m.peekClose)
+            }
+        }
+        return nil
     }
 }
 

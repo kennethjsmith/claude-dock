@@ -2,7 +2,7 @@
 
 A hidden sidebar on the left edge of the screen for your Claude Code sessions in macOS Terminal.
 Touch the left edge with the mouse and it slides out, like the Dock: one row per session, showing what
-it's doing and for how long. Click a row to jump to that Terminal tab.
+it's doing and for how long. Click a row to jump to that Terminal tab. Right-click a row for more.
 
 When a session needs you, a small tab for it **peeks out of the left edge and slowly undulates
 until you deal with it**. It never times out. Approvals and questions stay out until they're answered.
@@ -31,8 +31,13 @@ hover over a tab, or right-click it. A short or sideways-only pull springs back.
 panel until you answer it, and the next thing that needs you peeks out again. If you dismiss something
 by mistake, right-click and choose **Bring back**. **Dismiss all** is in the same menu.
 
+**Sounds:** a sound plays when a turn finishes (or fails) and another when Claude needs you, at most one
+a second. Pick them, or turn them off, under **Sound when Claude finishes** and **Sound when Claude needs
+you**; choosing one plays it. The list has macOS's alert sounds plus any sound file you put in
+`~/Library/Sounds` (.aiff, .wav, .mp3, .m4a); **Add your own…** opens that folder.
+
 Right-click the panel (or use the ≡ / ⋯ button) for **Skin**, **Large size**, **Peek out when Claude needs you**,
-**Open at login**, and **Quit**.
+the two sounds, **Open at login**, and **Quit**.
 
 Skins: retro **Amp Classic**, **Y2K Chrome**, **Bondi Blue** (beveled frames, LCD lists, pixel fonts, a
 spectrum visualizer that dances while anything is working); modern **Glass**, **Midnight**, **Daylight**,
@@ -99,8 +104,10 @@ Three sources, merged once a second (`SessionStore.swift`):
 Without the hooks (for example where managed settings don't allow them) it still lists every session and
 shows working and done from the tab titles, but can't tell an approval from a question.
 
-Running `claude` processes come from `sysctl` (the native installer's process is named after its
-version, e.g. `2.1.332`, so it's matched by its path `~/.local/share/claude/versions/`).
+Running `claude` processes come from `sysctl` (`Sources/ClaudeProcess`, shared by the app and the hook).
+The native installer's process is named after its version, e.g. `2.1.332`, so it's matched by its path
+`~/.local/share/claude/versions/`. What's been checked is remembered per process id *and* name: a claude
+started in a new tab is briefly the shell that's about to become it, under the same id.
 
 Why raw Apple Events and not AppleScript: `NSAppleScript` off the main thread spins the main run loop
 from the wrong thread (timers fired on a background thread and crashed), and the per-tab AppleScript
@@ -114,10 +121,12 @@ took ~750 ms. Five bulk `get` events take ~40 ms on a background queue.
   Claude Code update can break part of the detection.
 - Approval detection has been checked with simulated hook events more than with real prompts.
 
-## Dev modes
+## Development
 
 ```sh
 swift build
+scripts/tests.sh                             # the tests (Swift Testing); extra arguments go to swift test
+scripts/tests.sh --filter SessionStore
 .build/debug/ClaudeDock --dump 5             # print what detection sees, once a second
 .build/debug/ClaudeDock --snapshot <dir>     # render every skin (panel + peek tabs) to PNGs
 .build/debug/ClaudeDock --snapshot <dir> --large
@@ -126,17 +135,27 @@ swift build
                                              # whatever starts peeking, prints what's left each time
 ```
 
+`scripts/tests.sh` exists because with only the Command Line Tools installed (no Xcode), plain
+`swift test` can't find Swift Testing's macro plugin; the script points the compiler at it. The tests
+cover the hook's summaries, the event state machine, how hooks, tab titles and transcripts merge into
+one status (including what's flagged, what peeks and what makes a sound), dismissing and bringing back,
+tab-title parsing, text formatting, the peek tabs' animation and gestures, panel and peek layout, process
+detection, and `install-hooks.py` (run against a throwaway home folder).
+
 ## Files
 
-- `Sources/ClaudeDockHook/main.swift`: the hook (stdin JSON → one summarized line)
+- `Sources/ClaudeProcess/`: finding claude processes and their terminals (used by the app and the hook)
+- `Sources/ClaudeDockHook/`: the hook (`HookLine.swift`: stdin JSON → one summarized line)
 - `Sources/ClaudeDock/EventLog.swift`: reads event files; per-session state machine
-- `Sources/ClaudeDock/SystemScan.swift`: claude processes, transcript interrupt check
+- `Sources/ClaudeDock/TranscriptCheck.swift`: spots rejections and Esc in the transcript
 - `Sources/ClaudeDock/TerminalBridge.swift`: Apple Events to Terminal
-- `Sources/ClaudeDock/SessionStore.swift`: merges it all; attention/seen logic
+- `Sources/ClaudeDock/SessionStore.swift`: merges it all; attention/seen logic; sound cues
 - `Sources/ClaudeDock/DockController.swift`: windows, edge reveal, peek strip, clicks, swipes, menu
-- `Sources/ClaudeDock/PeekMotion.swift`: hover, drag and dismiss animation timing for the peek tabs
+- `Sources/ClaudeDock/PeekMotion.swift`: peek tab animation timing, gesture thresholds and layout
+- `Sources/ClaudeDock/Sounds.swift`: the sound list and playback
 - `Sources/ClaudeDock/PanelView.swift`, `Pixel.swift`, `Skins.swift`: the looks
-- `scripts/build.sh`, `scripts/install-hooks.py`, `Install.command`, `Uninstall.command`
+- `Tests/ClaudeDockTests/`: the tests
+- `scripts/build.sh`, `scripts/tests.sh`, `scripts/install-hooks.py`, `Install.command`, `Uninstall.command`
 
 ## Later
 

@@ -1,0 +1,132 @@
+import Darwin
+
+/// Finding running Claude Code processes and the terminals they're on. The app lists every claude
+/// that has a terminal; the hook walks up from itself to the claude that started it.
+public enum ClaudeProcess {
+    /// One process, as the kernel describes it.
+    public struct Info: Equatable {
+        public var pid: pid_t
+        public var ppid: pid_t
+        /// Controlling terminal device, or -1 for none.
+        public var tdev: dev_t
+        /// The kernel's short name for it (p_comm, at most 16 characters).
+        public var name: String
+
+        public init(pid: pid_t, ppid: pid_t, tdev: dev_t, name: String) {
+            self.pid = pid
+            self.ppid = ppid
+            self.tdev = tdev
+            self.name = name
+        }
+
+        init(_ kp: kinfo_proc) {
+            pid = kp.kp_proc.p_pid
+            ppid = kp.kp_eproc.e_ppid
+            tdev = kp.kp_eproc.e_tdev
+            name = withUnsafeBytes(of: kp.kp_proc.p_comm) { raw in
+                String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+            }
+        }
+    }
+
+    /// An npm install is called "claude". The native installer runs Claude from
+    /// ~/.local/share/claude/versions/<version>, so its kernel name is the version ("2.1.332"):
+    /// for anything not called "claude", check the executable's path.
+    public static func isClaude(name: String, path: () -> String?) -> Bool {
+        if name == "claude" { return true }
+        guard let p = path() else { return false }
+        return p.hasSuffix("/claude") || p.contains("/claude/versions/")
+    }
+
+    public static func info(_ pid: pid_t) -> Info? {
+        var kp = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, u_int(mib.count), &kp, &size, nil, 0) == 0, size > 0 else { return nil }
+        return Info(kp)
+    }
+
+    /// Every process on the machine.
+    public static func all() -> [Info] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0 else { return [] }
+        let stride = MemoryLayout<kinfo_proc>.stride
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 32)
+        size = procs.count * stride
+        guard sysctl(&mib, 3, &procs, &size, nil, 0) == 0 else { return [] }
+        return procs.prefix(size / stride).map(Info.init)
+    }
+
+    public static func path(_ pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    /// "/dev/ttys003" for a terminal device; nil for none.
+    public static func ttyName(_ tdev: dev_t) -> String? {
+        guard tdev != -1, let n = devname(tdev, S_IFCHR) else { return nil }
+        let name = String(cString: n)
+        return name.isEmpty || name == "??" ? nil : "/dev/" + name
+    }
+
+    /// Hooks run in their own session with no terminal, so walk up from `pid` to the claude process
+    /// and borrow its terminal. That's how the app matches hook events to Terminal tabs.
+    public static func claudeAbove(_ pid: pid_t,
+                                   info: (pid_t) -> Info? = ClaudeProcess.info,
+                                   path: (pid_t) -> String? = ClaudeProcess.path,
+                                   ttyName: (dev_t) -> String? = ClaudeProcess.ttyName) -> (tty: String?, claude: pid_t?) {
+        var pid = pid
+        var tty: String?
+        var claude: pid_t?
+        for _ in 0..<12 {
+            guard pid > 1, let p = info(pid) else { break }
+            if claude == nil && isClaude(name: p.name, path: { path(p.pid) }) { claude = p.pid }
+            if tty == nil { tty = ttyName(p.tdev) }
+            if tty != nil && claude != nil { break }
+            pid = p.ppid
+        }
+        return (tty, claude)
+    }
+}
+
+/// Lists the terminals that have a claude running on them, remembering which processes are claude
+/// between scans so each one's path is looked up once. Use from one queue only (hence unchecked Sendable).
+public final class ClaudeScanner: @unchecked Sendable {
+    private struct Key: Hashable {
+        let pid: pid_t
+        let name: String
+    }
+
+    private var known: [Key: Bool] = [:]
+    private let path: (pid_t) -> String?
+    private let ttyName: (dev_t) -> String?
+
+    public init(path: @escaping (pid_t) -> String? = ClaudeProcess.path,
+                ttyName: @escaping (dev_t) -> String? = ClaudeProcess.ttyName) {
+        self.path = path
+        self.ttyName = ttyName
+    }
+
+    /// Terminal device ("/dev/ttys003") → pid of the claude running on it.
+    public func scan(_ procs: [ClaudeProcess.Info] = ClaudeProcess.all()) -> [String: pid_t] {
+        var out: [String: pid_t] = [:]
+        var alive = Set<Key>()
+        for p in procs where p.tdev != -1 {
+            // Remembered by pid AND name. A claude started in a new tab is briefly a forked shell
+            // ("zsh") before it becomes claude under the same pid; remembering that first "no" by pid
+            // alone would hide the session for as long as it runs.
+            let key = Key(pid: p.pid, name: p.name)
+            alive.insert(key)
+            let yes = known[key] ?? ClaudeProcess.isClaude(name: p.name, path: { path(p.pid) })
+            known[key] = yes
+            guard yes, let tty = ttyName(p.tdev) else { continue }
+            // If a claude runs another claude on the same terminal, the older one is the interactive one.
+            if let existing = out[tty], existing < p.pid { continue }
+            out[tty] = p.pid
+        }
+        known = known.filter { alive.contains($0.key) }
+        return out
+    }
+}

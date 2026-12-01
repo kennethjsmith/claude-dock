@@ -208,7 +208,8 @@ struct Metrics {
 
     func maxRows(fitting h: CGFloat) -> Int {
         let fixed = pad * 2 + titleH + listInset * 2 + footerH
-        return max(1, Int((h - fixed + rowGap) / (rowH + rowGap)))
+        // The small nudge keeps an exact fit from rounding down a row (Large sizes aren't whole numbers).
+        return max(1, Int((h - fixed + rowGap) / (rowH + rowGap) + 0.001))
     }
 
     func rowIndex(atY y: CGFloat) -> Int? {

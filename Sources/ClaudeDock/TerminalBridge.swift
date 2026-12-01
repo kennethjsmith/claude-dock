@@ -13,7 +13,7 @@ struct TermTab {
 /// Talks to Terminal.app with raw Apple Events (no AppleScript interpreter, which isn't safe off the
 /// main thread and is ~15x slower). Reads every tab's tty/title, and brings a tab forward.
 /// macOS tabs are separate windows under the hood, so each tab shows up as its own window.
-final class TerminalBridge {
+final class TerminalBridge: @unchecked Sendable {
     static let bundleID = "com.apple.Terminal"
     static let notAuthorized = -1743   // errAEEventNotPermitted
 

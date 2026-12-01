@@ -9,11 +9,16 @@ final class Prefs: ObservableObject {
     @Published var skinID: String { didSet { defaults.set(skinID, forKey: "skin") } }
     @Published var large: Bool { didSet { defaults.set(large, forKey: "large") } }
     @Published var peek: Bool { didSet { defaults.set(peek, forKey: "peek") } }
+    /// Sound names (see Sounds); "" is off.
+    @Published var finishSound: String { didSet { defaults.set(finishSound, forKey: "finishSound") } }
+    @Published var askSound: String { didSet { defaults.set(askSound, forKey: "askSound") } }
 
     private init() {
         skinID = defaults.string(forKey: "skin") ?? Skin.ampClassic.id
         large = defaults.bool(forKey: "large")
         peek = defaults.object(forKey: "peek") as? Bool ?? true
+        finishSound = defaults.string(forKey: "finishSound") ?? "Pop"
+        askSound = defaults.string(forKey: "askSound") ?? "Glass"
     }
 
     var skin: Skin { Skin.byID(skinID) }

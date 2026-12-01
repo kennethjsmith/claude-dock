@@ -43,6 +43,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         EventLog.cleanup()
         let store = SessionStore()
         let controller = DockController(store: store, prefs: Prefs.shared)
+        store.onCue = { cue in
+            Sounds.play(cue == .needsYou ? Prefs.shared.askSound : Prefs.shared.finishSound)
+        }
         store.start()
         controller.start()
         self.store = store

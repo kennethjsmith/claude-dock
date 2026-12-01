@@ -1,4 +1,5 @@
 import AppKit
+import ClaudeProcess
 import Combine
 
 /// Once a second: find every running claude, read hook events, Terminal tab titles and
@@ -7,6 +8,11 @@ import Combine
 final class SessionStore: ObservableObject {
     @Published private(set) var sessions: [Session] = []
     @Published private(set) var automationBlocked = false
+
+    /// Something just happened that's worth a sound: a turn finished (or failed), or Claude is waiting on you.
+    enum Cue { case finished, needsYou }
+    /// Called at most once a second, with the most urgent cue of that second.
+    var onCue: (@MainActor (Cue) -> Void)?
 
     /// Sessions that should peek out from the edge: flagged, not dismissed, and not the tab you're looking at.
     var peekSessions: [Session] {
@@ -29,9 +35,10 @@ final class SessionStore: ObservableObject {
         var resolvedAsk: Double?
         var sinceKnown = false
         var quiet = false
+        var cuedAt: Date?
     }
 
-    private struct Snap {
+    struct Snap {
         var ttys: [String: pid_t]
         var hooks: [String: HookSession]
         var interrupts: [String: Double]
@@ -40,6 +47,7 @@ final class SessionStore: ObservableObject {
 
     private let terminal = TerminalBridge()
     private let log = EventLog()
+    private let scanner = ClaudeScanner()
     private let io = DispatchQueue(label: "claude-dock.io", qos: .utility)
     private var tracks: [String: Track] = [:]
     private var timer: Timer?
@@ -122,9 +130,9 @@ final class SessionStore: ObservableObject {
         busy = true
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == TerminalBridge.bundleID
         let running = !NSRunningApplication.runningApplications(withBundleIdentifier: TerminalBridge.bundleID).isEmpty
-        let log = self.log, terminal = self.terminal
+        let log = self.log, terminal = self.terminal, scanner = self.scanner
         io.async {
-            let ttys = ProcessScan.claudeTTYs()
+            let ttys = scanner.scan()
             log.poll()
             let hooks = log.latestByTTY()
             var interrupts: [String: Double] = [:]
@@ -146,8 +154,7 @@ final class SessionStore: ObservableObject {
         Int(tty.drop { !$0.isNumber }) ?? Int.max
     }
 
-    private func merge(_ s: Snap, terminalFront: Bool) {
-        let now = Date()
+    func merge(_ s: Snap, terminalFront: Bool, now: Date = Date()) {
         automationBlocked = s.scan.error == TerminalBridge.notAuthorized
         let tabByTTY = Dictionary(s.scan.tabs.map { ($0.tty, $0) }, uniquingKeysWith: { a, _ in a })
         let order = s.ttys.keys.sorted { a, b in
@@ -158,6 +165,7 @@ final class SessionStore: ObservableObject {
         }
 
         var out: [Session] = []
+        var cue: Cue?
         for tty in order {
             let tab = tabByTTY[tty]
             let hook = s.hooks[tty]
@@ -227,12 +235,22 @@ final class SessionStore: ObservableObject {
 
             let changed = st != tr.status || (st.wantsAttention && (ts ?? 0) != tr.statusTS)
             if changed {
+                let before = tr.status
                 tr.status = st
                 tr.statusTS = ts ?? 0
                 tr.since = min(now, ts.map { Date(timeIntervalSince1970: $0) } ?? now)
                 tr.sinceKnown = ts != nil || !firstPass
                 tr.seen = firstPass || !st.wantsAttention
                 tr.quiet = false
+                if !firstPass && st.wantsAttention {
+                    // A finish can be reported twice a moment apart (the tab title, then the Stop hook): one sound.
+                    let echo = !st.isAsk && before.wantsAttention && !before.isAsk
+                        && tr.cuedAt.map { now.timeIntervalSince($0) < 5 } == true
+                    if !echo {
+                        cue = st.isAsk ? .needsYou : cue ?? .finished
+                        tr.cuedAt = now
+                    }
+                }
             }
 
             let viewed = terminalFront && (tab?.frontmost ?? false) && (tab?.selected ?? false)
@@ -254,6 +272,7 @@ final class SessionStore: ObservableObject {
         tracks = tracks.filter { s.ttys[$0.key] != nil }
         firstPass = false
         if out != sessions { sessions = out }
+        if let cue { onCue?(cue) }
     }
 
     private static func pickName(_ title: String, _ hook: HookSession?, _ tty: String) -> String {
