@@ -9,6 +9,15 @@ until you deal with it**. It never times out. Approvals and questions stay out u
 "Done" and "error" go away once you've looked at that tab. To avoid screen burn-in, the peek tabs
 keep moving: they breathe in and out of the edge, and the whole strip drifts slowly up and down.
 
+<p>
+  <img src="docs/glass.jpg" alt="Glass skin: the panel and the peek tabs" width="100%">
+</p>
+<p>
+  <img src="docs/midnight.jpg" alt="Midnight skin" width="32%">
+  <img src="docs/daylight.jpg" alt="Daylight skin" width="32%">
+  <img src="docs/neon.jpg" alt="Neon skin" width="32%">
+</p>
+
 | Status | Meaning | Stays flagged until |
 |---|---|---|
 | **Needs approval** | A permission dialog is waiting (shows the tool and command) | You approve or reject it |
