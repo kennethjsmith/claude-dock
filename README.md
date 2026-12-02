@@ -9,11 +9,6 @@ until you deal with it**. It never times out. Approvals and questions stay out u
 "Done" and "error" go away once you've looked at that tab. To avoid screen burn-in, the peek tabs
 keep moving: they breathe in and out of the edge, and the whole strip drifts slowly up and down.
 
-<p>
-  <img src="docs/amp-classic.png" alt="Amp Classic skin: the panel and the peek tabs" width="49%">
-  <img src="docs/glass.jpg" alt="Glass skin: the panel and the peek tabs" width="49%">
-</p>
-
 | Status | Meaning | Stays flagged until |
 |---|---|---|
 | **Needs approval** | A permission dialog is waiting (shows the tool and command) | You approve or reject it |
