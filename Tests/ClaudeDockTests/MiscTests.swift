@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import ClaudeDock
@@ -58,6 +59,32 @@ struct FormattingTests {
         #expect(Sounds.names(in: dir.appendingPathComponent("missing")).isEmpty)
     }
 
+    @Test func volumeSliderIsEvenToTheEar() {
+        #expect(Sounds.gain(1) == 1)
+        #expect(Sounds.gain(0.5) == 0.25)      // -12 dB halfway
+        #expect(Sounds.gain(0) == 0)
+        #expect(Sounds.gain(-1) == 0)
+        #expect(Sounds.gain(2) == 1)
+    }
+
+    @MainActor @Test func soundRowPlayButtonPreviewsAndTheNameChooses() {
+        var log: [String] = []
+        let row = SoundRowView(title: "Glass", checked: false, onChoose: { log.append("choose") }, onPreview: { log.append("preview") })
+        row.setFrameSize(NSSize(width: 260, height: SoundRowView.rowHeight))
+        func click(_ x: CGFloat) {
+            row.mouseUp(with: NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: x, y: row.bounds.midY), modifierFlags: [],
+                                                 timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!)
+        }
+        click(260 - 15 - 8)   // the ▶
+        click(40)             // the name
+        #expect(log == ["preview", "choose"])
+        let off = SoundRowView(title: "Off", checked: true, onChoose: { log.append("off") }, onPreview: nil)
+        off.setFrameSize(NSSize(width: 260, height: SoundRowView.rowHeight))
+        off.mouseUp(with: NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: 260 - 23, y: 10), modifierFlags: [],
+                                             timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)!)
+        #expect(log.last == "off")   // no ▶ on Off: the whole row chooses
+    }
+
     @Test(.enabled(if: FileManager.default.fileExists(atPath: "/System/Library/Sounds/Glass.aiff")))
     func defaultSoundsExist() {
         let system = Sounds.names(in: Sounds.systemFolder)
@@ -107,11 +134,15 @@ struct InstallHooksTests {
         #expect(try run() == 0)
         #expect(try run() == 0)
         var h = try hooks()
-        #expect(ours(h) == 14)                       // once per event, even after installing twice
+        #expect(ours(h) == 15)                       // once per event plus the note, even after installing twice
         #expect(h.count == 14)
         #expect(h["Stop"]?.count == 2)               // yours, then ours
         let entry = h["PermissionRequest"]?.first?["hooks"] as? [[String: Any]]
         #expect(entry?.first?["async"] as? Bool == true)
+        // At session start: the async status hook, then the note hook, which has to run in step to be heard.
+        let start = (h["SessionStart"] ?? []).compactMap { ($0["hooks"] as? [[String: Any]])?.first }
+        #expect(start.map { $0["async"] as? Bool } == [true, nil])
+        #expect((start.last?["command"] as? String)?.hasSuffix("claude-dock-hook\" --context") == true)
         let backups = try FileManager.default.contentsOfDirectory(atPath: settings.deletingLastPathComponent().path)
             .filter { $0.hasPrefix("settings.json.before-claude-dock-hooks-") }
         #expect(backups.count == 1)
@@ -131,6 +162,6 @@ struct InstallHooksTests {
         #expect(try run("--remove") == 0)            // nothing to remove: no file appears
         #expect(!FileManager.default.fileExists(atPath: settings.path))
         #expect(try run() == 0)
-        #expect(ours(try hooks()) == 14)
+        #expect(ours(try hooks()) == 15)
     }
 }

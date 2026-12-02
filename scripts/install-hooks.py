@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Add Claude Dock's status hooks to ~/.claude/settings.json (or take them out with --remove).
 
-Every hook is async, so it never slows Claude down; it just appends a line to
-~/Library/Application Support/Claude Dock/events/.
+Every status hook is async, so it never slows Claude down; it just appends a line to
+~/Library/Application Support/Claude Dock/events/. One more SessionStart hook (not async, a few
+milliseconds) hands Claude a short note asking it to report its steps, but only while that option is
+on in Claude Dock's menu; otherwise it prints nothing.
 
 Before changing anything it copies settings.json to
 ~/.claude/settings.json.before-<change>-<date> (or into --backup-dir DIR).
@@ -77,6 +79,7 @@ def main() -> None:
     if not args.remove:
         for event in EVENTS:
             hooks.setdefault(event, []).append({"hooks": [{"type": "command", "command": COMMAND, "async": True}]})
+        hooks["SessionStart"].append({"hooks": [{"type": "command", "command": COMMAND + " --context", "timeout": 5}]})
 
     if hooks:
         data["hooks"] = hooks

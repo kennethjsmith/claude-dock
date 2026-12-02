@@ -1,19 +1,22 @@
 import AppKit
+import CoreImage
 import SwiftUI
 
 /// `ClaudeDock --snapshot <dir> [--large]` renders every skin (panel + peek tabs) with sample
-/// sessions to PNGs, so looks can be checked without touching the real screen.
+/// sessions to PNGs, so looks can be checked without touching the real screen. Add
+/// `--wallpaper <image>` to put that picture behind them, blurred under the panels the way
+/// frosted glass shows it, for README screenshots.
 /// `ClaudeDock --dump [seconds]` prints what the live detection sees, once a second.
 @MainActor
 enum DevModes {
-    static func snapshot(dir: String, large: Bool) {
+    static func snapshot(dir: String, large: Bool, wallpaper: String? = nil) {
         RenderEnv.snapshot = true
-        PixelFonts.shared.backing = 2
         let now = Date()
         func ago(_ s: Double) -> Date { now.addingTimeInterval(-s) }
         let sessions = [
             Session(tty: "/dev/ttys000", number: 1, name: "Fix flaky login test", status: .working,
-                    detail: "Bash: swift build -c release", since: ago(42), needsYou: false, isViewed: false, hooked: true),
+                    detail: "Bash: swift build -c release", since: ago(42), needsYou: false, isViewed: false, hooked: true,
+                    turnStart: ago(140)),
             Session(tty: "/dev/ttys003", number: 2, name: "api-server", status: .approval,
                     detail: "Bash: rm -rf out/cache", since: ago(185), needsYou: true, isViewed: false, hooked: true),
             Session(tty: "/dev/ttys004", number: 3, name: "Write release notes for v2.3", status: .done,
@@ -27,10 +30,13 @@ enum DevModes {
             Session(tty: "/dev/ttys005", number: 7, name: "Migrate config loading to TOML", status: .plan,
                     detail: "Plan ready for your review", since: ago(300), needsYou: true, isViewed: false, hooked: true),
             Session(tty: "/dev/ttys006", number: 8, name: "Refactor the billing module", status: .working,
-                    detail: "Thinking…", since: ago(8), needsYou: false, isViewed: true, hooked: true),
+                    detail: "Edit: Invoice.swift", since: ago(8), needsYou: false, isViewed: true, hooked: true,
+                    turnStart: ago(380), steps: Steps(done: 3, total: 7, at: now.timeIntervalSince1970 - 60)),
         ]
         let peekItems = sessions.filter { $0.needsYou && !$0.isViewed }
             .sorted { ($0.status.priority, $0.since) < ($1.status.priority, $1.since) }
+        // Made-up past turns: half done within ~80 s, a long tail out to half an hour.
+        let history = (1...100).map { 80 * exp(1.3 * sqrt(2) * erfInverse(2 * (Double($0) - 0.5) / 100 - 1)) }.sorted()
         let out = URL(fileURLWithPath: dir)
         try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
 
@@ -38,21 +44,49 @@ enum DevModes {
             let m = Metrics(skin: skin, large: large)
             let peekH = CGFloat(peekItems.count) * m.peekH + CGFloat(peekItems.count - 1) * m.peekGap + m.peekPad * 2
             let view = HStack(alignment: .top, spacing: 40) {
-                PanelBody(sessions: sessions, skin: skin, m: m, t: 0.9, now: now, hoveredID: sessions[4].id)
+                PanelBody(sessions: sessions, skin: skin, m: m, t: 0.9, now: now, hoveredID: sessions[4].id, history: history)
                 PeekStack(items: peekItems, skin: skin, m: m, t: 0.9,
                           motion: PeekMotion(hoverID: peekItems.first?.id, hoverAt: -1))
                     .frame(width: m.peekW + m.peekPad, height: peekH)
             }
             .padding(30)
-            .background(LinearGradient(colors: [Color(hex: "2B4C7E"), Color(hex: "6B8FC4")], startPoint: .topLeading, endPoint: .bottomTrailing))
+            .background {
+                if wallpaper == nil {
+                    LinearGradient(colors: [Color(hex: "2B4C7E"), Color(hex: "6B8FC4")], startPoint: .topLeading, endPoint: .bottomTrailing)
+                }
+            }
             let r = ImageRenderer(content: view)
             r.scale = 2
-            guard let cg = r.cgImage,
-                  let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { continue }
+            guard let drawn = r.cgImage else { continue }
+            let cg = wallpaper.flatMap { onWallpaper(drawn, $0) } ?? drawn
+            guard let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { continue }
             let file = out.appendingPathComponent("\(skin.id)\(large ? "-large" : "").png")
             try? png.write(to: file)
             print(file.path)
         }
+    }
+
+    /// Puts the picture behind what was drawn, blurred wherever a panel covers it.
+    private static func onWallpaper(_ drawn: CGImage, _ path: String) -> CGImage? {
+        guard let wall = CIImage(contentsOf: URL(fileURLWithPath: path), options: [.applyOrientationProperty: true]) else { return nil }
+        let top = CIImage(cgImage: drawn)
+        let box = top.extent
+        let k = max(box.width / wall.extent.width, box.height / wall.extent.height)
+        let scaled = wall.transformed(by: CGAffineTransform(scaleX: k, y: k))
+        let back = scaled.transformed(by: CGAffineTransform(translationX: (box.width - scaled.extent.width) / 2 - scaled.extent.minX,
+                                                            y: (box.height - scaled.extent.height) / 2 - scaled.extent.minY))
+            .cropped(to: box)
+        let frosted = back.clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 44])
+            .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.5])
+            .cropped(to: box)
+        // White where a panel is (its fill is over half opaque), black elsewhere, glows included.
+        let a = CIVector(x: 0, y: 0, z: 0, w: 10), bias = CIVector(x: -4.5, y: -4.5, z: -4.5, w: 1)
+        let mask = top.applyingFilter("CIColorMatrix", parameters: ["inputRVector": a, "inputGVector": a, "inputBVector": a,
+                                                                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputBiasVector": bias])
+            .applyingFilter("CIColorClamp")
+        let under = frosted.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: back, kCIInputMaskImageKey: mask])
+        return CIContext().createCGImage(top.composited(over: under), from: box)
     }
 
     static func dump(seconds: Double) {
@@ -67,8 +101,12 @@ enum DevModes {
             for s in store.sessions {
                 let flags = (s.needsYou ? " NEEDS-YOU" : "") + (s.isViewed ? " viewed" : "") + (s.hooked ? " hooked" : "")
                 print("  \(s.number). [\(s.status.rawValue)]\(flags) \(s.name) — \(s.detail.prefix(70)) (\(Fmt.short(Date().timeIntervalSince(s.since))))")
+                if let e = Estimate.make(turnStart: s.turnStart, steps: s.steps, history: store.turnLengths, now: Date()) {
+                    print("     progress: \(e.label()), bar \(Int(e.fraction * 100))%, turn \(Fmt.short(Date().timeIntervalSince(s.turnStart!)))")
+                }
             }
             if store.automationBlocked { print("  ! Terminal automation not allowed") }
+            if n == 1 { print("  past turns known: \(store.turnLengths.count)") }
         }
     }
 
@@ -152,4 +190,11 @@ enum DevModes {
         wait(0.3)
         print("after undo:", names())
     }
+}
+
+/// Inverse of erf (Winitzki's approximation), for spreading the snapshot's made-up turn lengths.
+private func erfInverse(_ x: Double) -> Double {
+    let a = 0.147, ln = log(1 - x * x)
+    let t = 2 / (Double.pi * a) + ln / 2
+    return (x < 0 ? -1 : 1) * sqrt(sqrt(t * t - ln / a) - t)
 }

@@ -4,6 +4,7 @@ enum Paths {
     static let support = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Claude Dock", isDirectory: true)
     static let events = support.appendingPathComponent("events", isDirectory: true)
+    static let turnHistory = support.appendingPathComponent("turns.json")
 }
 
 /// Something Claude is waiting on you for.
@@ -27,6 +28,11 @@ struct HookSession {
     var pending: PendingAsk?
     var lastTS: Double = 0
     var ended = false
+    /// When the current stretch of work began: your prompt, or Claude picking up again by itself
+    /// (say, when a background agent it started finishes). nil while it isn't working.
+    var turnStart: Double?
+    /// When you sent the prompt the current turn answers. The Stop that ends it makes a Turn.
+    var promptTS: Double?
 
     static func toolText(_ tool: String?, _ detail: String) -> String {
         guard let tool, !tool.isEmpty else { return detail }
@@ -41,15 +47,18 @@ struct HookSession {
         return detail.isEmpty ? name : "\(name): \(detail)"
     }
 
-    mutating func apply(_ o: [String: Any]) {
+    /// Returns the turn this event finished, if it finished one you'd prompted.
+    @discardableResult
+    mutating func apply(_ o: [String: Any]) -> Turn? {
         let ts = o["ts"] as? Double ?? 0
         if let v = o["tty"] as? String { tty = v }
         if let v = o["cwd"] as? String { cwd = v }
         if let v = o["transcript_path"] as? String { transcript = v }
         if let v = o["session_title"] as? String { title = v }
         // Hooks run async, so lines can land slightly out of order. Ignore stale ones.
-        guard ts >= lastTS else { return }
+        guard ts >= lastTS else { return nil }
         lastTS = ts
+        var finished: Turn?
 
         let event = o["event"] as? String ?? ""
         let tool = o["tool_name"] as? String
@@ -71,6 +80,8 @@ struct HookSession {
         case "UserPromptSubmit":
             pending = nil
             act(.working, "Thinking…")
+            turnStart = ts
+            promptTS = ts
         case "PreToolUse":
             switch tool {
             case "AskUserQuestion":
@@ -123,6 +134,8 @@ struct HookSession {
         case "Stop":
             pending = nil
             act(.done, o["last_message"] as? String ?? "")
+            if let p = promptTS, o["subagent"] as? Bool != true { finished = Turn(session: id, start: p, length: ts - p) }
+            promptTS = nil
         case "StopFailure":
             pending = nil
             let err = (o["error"] as? String ?? "error").replacingOccurrences(of: "_", with: " ")
@@ -134,6 +147,13 @@ struct HookSession {
         default:
             break
         }
+        if activity == .working {
+            if turnStart == nil { turnStart = ts }
+        } else {
+            turnStart = nil
+            if activity != .done { promptTS = nil }   // failed or interrupted: not a turn to learn from
+        }
+        return finished
     }
 }
 
@@ -143,6 +163,8 @@ final class EventLog: @unchecked Sendable {
     private var offsets: [String: UInt64] = [:]
     private var partial: [String: Data] = [:]
     private(set) var sessions: [String: HookSession] = [:]
+    /// Turns finished since the last takeTurns().
+    private var turns: [Turn] = []
 
     init(dir: URL = Paths.events) {
         self.dir = dir
@@ -172,9 +194,14 @@ final class EventLog: @unchecked Sendable {
             lines.sort { ($0["ts"] as? Double ?? 0) < ($1["ts"] as? Double ?? 0) }
             for o in lines {
                 guard let sid = o["session_id"] as? String else { continue }
-                sessions[sid, default: HookSession(id: sid)].apply(o)
+                if let t = sessions[sid, default: HookSession(id: sid)].apply(o) { turns.append(t) }
             }
         }
+    }
+
+    func takeTurns() -> [Turn] {
+        defer { turns = [] }
+        return turns
     }
 
     /// The most recent live session on each terminal.

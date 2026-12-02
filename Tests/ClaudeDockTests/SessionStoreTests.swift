@@ -87,6 +87,35 @@ final class SessionStoreTests {
         #expect(cues == [.finished])
     }
 
+    @Test(arguments: [true, false])
+    func theTabYouAreLookingAtMakesASoundOnlyIfAllowed(forViewedTab: Bool) {
+        store.cuesForViewedTab = forViewedTab
+        var events = [ev("UserPromptSubmit", 1000)]
+        pass(events, title: "◐ proj", at: 1001, looking: true)
+        events.append(ev("Stop", 1005, ["last_message": "Done"]))
+        pass(events, title: "✳ proj", at: 1006, looking: true)
+        #expect(session.status == .done)
+        #expect(store.peekSessions.isEmpty)
+        #expect(cues == (forViewedTab ? [.finished] : []))
+        // Off in another app: the next question makes a sound either way.
+        events += [ev("UserPromptSubmit", 1010), ev("PermissionRequest", 1012, bash)]
+        pass(events, title: "✳ proj", at: 1013, looking: false)
+        #expect(session.status == .approval)
+        #expect(cues == (forViewedTab ? [.finished, .needsYou] : [.needsYou]))
+    }
+
+    @Test func aSilencedFinishIsNotRepeatedByItsEcho() {
+        store.cuesForViewedTab = false
+        var events = [ev("UserPromptSubmit", 1000)]
+        pass(events, title: "◐ proj", at: 1001, looking: true)
+        pass(events, title: "✳ proj", at: 1010, looking: true)
+        pass(events, title: "✳ proj", at: 1014, looking: true)   // finished, by the title
+        events.append(ev("Stop", 1014.5, ["last_message": "Done"]))
+        pass(events, title: "✳ proj", at: 1015)                  // the Stop hook, after you've switched away
+        #expect(session.detail == "Done")
+        #expect(cues.isEmpty)
+    }
+
     @Test func escWhileWorkingIsNotAFinish() {
         let events = [ev("UserPromptSubmit", 1000)]
         pass(events, title: "◐ proj", at: 1001)

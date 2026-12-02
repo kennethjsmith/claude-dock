@@ -48,6 +48,19 @@ struct HookTests {
         #expect(line["tool_input"] == nil)        // only the summary is kept
     }
 
+    @Test func theNoteGoesOnlyToChatsInATerminal() {
+        let start: [String: Any] = ["hook_event_name": "SessionStart", "source": "startup", "session_id": "s1"]
+        let out = HookLine.sessionContext(start, note: "Report your steps.\n", interactive: true)
+        let inner = out?["hookSpecificOutput"] as? [String: Any]
+        #expect(inner?["hookEventName"] as? String == "SessionStart")
+        #expect(inner?["additionalContext"] as? String == "Report your steps.")
+        #expect(HookLine.sessionContext(start, note: "Report your steps.", interactive: false) == nil)   // claude -p
+        #expect(HookLine.sessionContext(start, note: "  ", interactive: true) == nil)                     // option off
+        var sub = start
+        sub["agent_id"] = "a1"
+        #expect(HookLine.sessionContext(sub, note: "Report your steps.", interactive: true) == nil)       // a subagent
+    }
+
     @Test func eventFileNamesAreAlwaysPlain() {
         #expect(HookLine.fileName("0b9c-41aa") == "0b9c-41aa.jsonl")
         #expect(HookLine.fileName("../../etc/x y") == "______etc_x_y.jsonl")

@@ -1,6 +1,7 @@
 import Darwin
+import Foundation
 import Testing
-import ClaudeProcess
+@testable import ClaudeProcess
 
 /// Finding claude processes and their terminals (shared by the app and the hook).
 struct ProcessTests {
@@ -16,6 +17,22 @@ struct ProcessTests {
     ] as [(String, String?, Bool)])
     func recognizesClaude(name: String, path: String?, expected: Bool) {
         #expect(ClaudeProcess.isClaude(name: name, path: { path }) == expected)
+    }
+
+    @Test func commandLines() {
+        // argc, the executable path, padding, then the arguments (and the environment, which is ignored).
+        var buf = withUnsafeBytes(of: Int32(3)) { Array($0) }
+        buf += Array("/usr/local/bin/claude".utf8) + [0, 0, 0]
+        for a in ["claude", "-p", "fix it", "HOME=/Users/a"] { buf += Array(a.utf8) + [0] }
+        #expect(ClaudeProcess.parseProcArgs(buf) == ["claude", "-p", "fix it"])
+        #expect(ClaudeProcess.parseProcArgs([1, 0]) == nil)
+        #expect(ClaudeProcess.arguments(getpid())?.isEmpty == false)   // this test run's own
+
+        #expect(ClaudeProcess.isScripted(["claude", "-p", "fix it"]))
+        #expect(ClaudeProcess.isScripted(["claude", "--print"]))
+        #expect(ClaudeProcess.isScripted(["node", "cli.js", "--output-format", "stream-json"]))
+        #expect(!ClaudeProcess.isScripted(["claude"]))
+        #expect(!ClaudeProcess.isScripted(["claude", "--resume", "explain -p"]))
     }
 
     /// The bug: a claude started while the app runs is first seen as the shell that's about to become

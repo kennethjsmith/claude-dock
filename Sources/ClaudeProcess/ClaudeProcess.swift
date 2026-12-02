@@ -64,6 +64,42 @@ public enum ClaudeProcess {
         return String(cString: buf)
     }
 
+    /// A process's command line, from the kernel (KERN_PROCARGS2). nil if it can't be read.
+    public static func arguments(_ pid: pid_t) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        var buf = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        return parseProcArgs(Array(buf.prefix(size)))
+    }
+
+    /// KERN_PROCARGS2 is argc, the executable path, NUL padding, then argc NUL-terminated arguments.
+    static func parseProcArgs(_ buf: [UInt8]) -> [String]? {
+        let head = MemoryLayout<Int32>.size
+        guard buf.count > head else { return nil }
+        let argc = Int(buf.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) })
+        var i = head
+        while i < buf.count && buf[i] != 0 { i += 1 }   // the executable path
+        while i < buf.count && buf[i] == 0 { i += 1 }   // padding
+        var args: [String] = []
+        while args.count < argc && i < buf.count {
+            let start = i
+            while i < buf.count && buf[i] != 0 { i += 1 }
+            args.append(String(decoding: buf[start..<i], as: UTF8.self))
+            i += 1
+        }
+        return args
+    }
+
+    /// A run that prints a result and exits (`claude -p`, or a program driving claude, as the Agent SDK
+    /// does) rather than a chat in a terminal.
+    public static func isScripted(_ args: [String]) -> Bool {
+        args.contains { a in
+            a == "-p" || a == "--print" || ["--print=", "--output-format", "--input-format"].contains { a.hasPrefix($0) }
+        }
+    }
+
     /// "/dev/ttys003" for a terminal device; nil for none.
     public static func ttyName(_ tdev: dev_t) -> String? {
         guard tdev != -1, let n = devname(tdev, S_IFCHR) else { return nil }

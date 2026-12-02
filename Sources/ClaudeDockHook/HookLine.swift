@@ -26,6 +26,15 @@ enum HookLine {
         return out
     }
 
+    /// What `claude-dock-hook --context` prints at SessionStart: Claude Dock's note for Claude (see
+    /// ClaudeNote in the app), for chats in a terminal only. nil: print nothing.
+    static func sessionContext(_ obj: [String: Any], note: String, interactive: Bool) -> [String: Any]? {
+        let note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard interactive, !note.isEmpty, obj["agent_id"] == nil,
+              (obj["hook_event_name"] as? String ?? "SessionStart") == "SessionStart" else { return nil }
+        return ["hookSpecificOutput": ["hookEventName": "SessionStart", "additionalContext": note]]
+    }
+
     /// The event file for a session: its id with anything unusual replaced, so it's always a plain name.
     static func fileName(_ sessionID: String) -> String {
         String(sessionID.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" ? Character($0) : "_" }) + ".jsonl"

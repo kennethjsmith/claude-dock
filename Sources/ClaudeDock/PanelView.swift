@@ -15,11 +15,6 @@ struct VisualEffect: NSViewRepresentable {
     func updateNSView(_ v: NSVisualEffectView, context: Context) {}
 }
 
-func pixelSpec(_ style: TextStyle) -> (String, CGFloat) {
-    if case .pixel(let name, let size) = style { return (name, size) }
-    return ("Geneva", 9)
-}
-
 func systemFont(_ style: TextStyle, _ fs: CGFloat) -> Font {
     if case .system(let size, let weight, let design) = style { return .system(size: size * fs, weight: weight, design: design) }
     return .system(size: 12 * fs)
@@ -36,8 +31,6 @@ struct SkinText: View {
 
     var body: some View {
         switch style {
-        case .pixel(let name, let size):
-            PixelLabel(text: text, font: name, size: size, color: color, px: m.px, maxWidth: maxWidth, wave: wave)
         case .system(let size, _, _):
             if let t = wave {
                 let maxChars = Int((maxWidth ?? 220) / (size * m.fs * 0.62))
@@ -56,22 +49,6 @@ struct SkinText: View {
     }
 }
 
-struct Stripes: View {
-    let color: Color
-    var px: CGFloat = 1
-
-    var body: some View {
-        Canvas { ctx, size in
-            var y: CGFloat = 0
-            while y < size.height {
-                ctx.fill(Path(CGRect(x: 0, y: y, width: size.width, height: px)), with: .color(color))
-                y += 2 * px
-            }
-        }
-        .allowsHitTesting(false)
-    }
-}
-
 struct FrameBackground: View {
     let skin: Skin
     let m: Metrics
@@ -80,17 +57,12 @@ struct FrameBackground: View {
         ZStack {
             if skin.material && !RenderEnv.snapshot { VisualEffect() }
             LinearGradient(colors: [skin.frameTop, skin.frameBottom], startPoint: .top, endPoint: .bottom)
-            if skin.pinstripe, let c = skin.stripes { Stripes(color: c.opacity(0.16), px: m.px) }
-            if m.retro {
-                Bevel(light: skin.bevelLight, dark: skin.bevelDark, width: m.px)
-            } else {
-                RoundedRectangle(cornerRadius: skin.cornerRadius, style: .continuous).strokeBorder(skin.border, lineWidth: 1)
-            }
+            RoundedRectangle(cornerRadius: skin.cornerRadius, style: .continuous).strokeBorder(skin.border, lineWidth: 1)
         }
     }
 }
 
-/// Retro: a little sprite glyph. Modern: SF Symbols, with a spinning arc while working.
+/// SF Symbols, with a spinning arc while working.
 struct StatusIcon: View {
     let status: Status
     let color: Color
@@ -98,10 +70,7 @@ struct StatusIcon: View {
     let m: Metrics
 
     var body: some View {
-        if m.retro {
-            let blink = status == .working && sin(t * 4) < -0.4
-            SpriteView(rows: Sprite.forStatus(status), color: color.opacity(blink ? 0.35 : 1), px: m.px)
-        } else if status == .working {
+        if status == .working {
             Circle().trim(from: 0, to: 0.7)
                 .stroke(color, style: StrokeStyle(lineWidth: 2.2 * m.fs, lineCap: .round))
                 .rotationEffect(.radians(t * 4.5))
@@ -136,62 +105,34 @@ func pulse(_ t: Double, _ s: Session) -> Double {
 
 // MARK: Rows
 
-struct RetroRow: View {
-    let s: Session
-    let skin: Skin
-    let m: Metrics
-    let t: Double
-    let now: Date
-    let hovered: Bool
+/// The progress bar along the bottom of a working row. A guess from your history is drawn fainter
+/// than Claude's own step count.
+struct ProgressLine: View {
+    let e: Estimate
+    let color: Color
+    let height: CGFloat
 
     var body: some View {
-        let px = m.px
-        let c = skin.status.color(s.status)
-        let (nf, ns) = pixelSpec(skin.nameStyle)
-        let (sf, ss) = pixelSpec(skin.subStyle)
-        let pf = PixelFonts.shared
-        let time = s.sinceKnown ? Fmt.clock(now.timeIntervalSince(s.since)) : ""
-        let inner = m.width - 2 * m.pad - 8 * px - 12 * px
-        let nameMax = inner - (pf.width(time, nf, ns) + 6) * px
-        let showTag = s.status != .idle
-        let tagW = showTag ? (pf.width(s.status.tag, sf, ss) + 5) * px : 0
-
-        HStack(spacing: 5 * px) {
-            StatusIcon(status: s.status, color: c, t: t, m: m)
-            VStack(alignment: .leading, spacing: 2 * px) {
-                HStack(spacing: 0) {
-                    PixelLabel(text: "\(s.number). \(s.name)", font: nf, size: ns, color: s.needsYou ? c : skin.text,
-                               px: px, maxWidth: nameMax, wave: s.needsYou && skin.wave ? t : nil)
-                    Spacer(minLength: 4 * px)
-                    PixelLabel(text: time, font: nf, size: ns, color: skin.timeText, px: px)
-                }
-                HStack(spacing: 4 * px) {
-                    if showTag { PixelLabel(text: s.status.tag, font: sf, size: ss, color: c, px: px) }
-                    PixelLabel(text: subText(s), font: sf, size: ss, color: skin.subText, px: px, maxWidth: inner - tagW)
-                    Spacer(minLength: 0)
-                }
+        GeometryReader { g in
+            let w = g.size.width
+            ZStack(alignment: .leading) {
+                Capsule().fill(color.opacity(0.18))
+                Capsule().fill(color.opacity(e.steps == nil ? 0.55 : 0.9))
+                    .frame(width: max(height, w * min(1, max(0, e.fraction))))
             }
         }
-        .padding(.horizontal, 4 * px)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(background(c))
-    }
-
-    @ViewBuilder private func background(_ c: Color) -> some View {
-        ZStack {
-            if s.isViewed { skin.viewedBG } else if hovered { skin.hoverBG }
-            if s.needsYou { c.opacity(0.10 + 0.16 * pulse(t, s)) }
-        }
+        .frame(height: height)
     }
 }
 
-struct ModernRow: View {
+struct Row: View {
     let s: Session
     let skin: Skin
     let m: Metrics
     let t: Double
     let now: Date
     let hovered: Bool
+    var estimate: Estimate?
 
     var body: some View {
         let fs = m.fs
@@ -218,7 +159,17 @@ struct ModernRow: View {
                     }
                     Text(subText(s)).font(systemFont(skin.subStyle, fs)).foregroundStyle(skin.subText)
                         .lineLimit(1).truncationMode(.tail)
+                    if let estimate {
+                        Spacer(minLength: 4)
+                        Text(estimate.label())
+                            .font(.system(size: 10 * fs, weight: .medium).monospacedDigit())
+                            .foregroundStyle(skin.timeText).lineLimit(1).fixedSize()
+                    }
                 }
+            }
+            // Under the text, in the gap above the row's bottom edge.
+            .overlay(alignment: .bottom) {
+                if let estimate { ProgressLine(e: estimate, color: c, height: 2 * fs).offset(y: 5 * fs) }
             }
         }
         .padding(.horizontal, 10 * fs)
@@ -239,11 +190,18 @@ struct PanelBody: View {
     let t: Double
     let now: Date
     var hoveredID: String?
+    /// Past turn lengths, sorted, when the progress display is on; nil when it's off.
+    var history: [Double]?
     var blocked = false
     var onMenu: () -> Void = {}
     var onAllow: () -> Void = {}
 
     private var working: Int { sessions.filter { $0.status == .working }.count }
+
+    private func estimate(_ s: Session) -> Estimate? {
+        guard let history, s.status == .working else { return nil }
+        return Estimate.make(turnStart: s.turnStart, steps: s.steps, history: history, now: now)
+    }
     private var needs: Int { sessions.filter { $0.needsYou }.count }
 
     var body: some View {
@@ -258,41 +216,24 @@ struct PanelBody: View {
         .clipShape(RoundedRectangle(cornerRadius: skin.cornerRadius, style: .continuous))
     }
 
-    @ViewBuilder private var titleBar: some View {
-        let px = m.px
-        if m.retro {
-            let (tf, ts) = pixelSpec(skin.titleStyle)
-            HStack(spacing: 4 * px) {
-                Button(action: onMenu) {
-                    SpriteView(rows: Sprite.menu, color: skin.titleText, px: px).padding(2 * px).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                Grip(color: skin.stripes ?? .gray, px: px)
-                PixelLabel(text: "CLAUDE DOCK", font: tf, size: ts, color: skin.titleText, px: px)
-                Grip(color: skin.stripes ?? .gray, px: px)
-                PixelLabel(text: "\(sessions.count)", font: tf, size: ts, color: skin.titleText, px: px)
+    private var titleBar: some View {
+        HStack(spacing: 8 * m.fs) {
+            Text("Claude").font(systemFont(skin.titleStyle, m.fs)).foregroundStyle(skin.titleText)
+            if needs > 0 {
+                Text("\(needs)")
+                    .font(.system(size: 10 * m.fs, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6 * m.fs).padding(.vertical, 1)
+                    .background(Capsule().fill(skin.status.approval))
             }
-            .padding(.horizontal, 2 * px)
-            .padding(.bottom, 2 * px)
-        } else {
-            HStack(spacing: 8 * m.fs) {
-                Text("Claude").font(systemFont(skin.titleStyle, m.fs)).foregroundStyle(skin.titleText)
-                if needs > 0 {
-                    Text("\(needs)")
-                        .font(.system(size: 10 * m.fs, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6 * m.fs).padding(.vertical, 1)
-                        .background(Capsule().fill(skin.status.approval))
-                }
-                Spacer()
-                Button(action: onMenu) {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 14 * m.fs)).foregroundStyle(skin.titleText)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+            Spacer()
+            Button(action: onMenu) {
+                Image(systemName: "ellipsis.circle").font(.system(size: 14 * m.fs)).foregroundStyle(skin.titleText)
+                    .contentShape(Rectangle())
             }
-            .padding(.horizontal, 6 * m.fs)
+            .buttonStyle(.plain)
         }
+        .padding(.horizontal, 6 * m.fs)
     }
 
     private var list: some View {
@@ -302,73 +243,28 @@ struct PanelBody: View {
                     .frame(maxWidth: .infinity, minHeight: m.rowH, maxHeight: m.rowH)
             }
             ForEach(sessions) { s in
-                Group {
-                    if m.retro {
-                        RetroRow(s: s, skin: skin, m: m, t: t, now: now, hovered: hoveredID == s.id)
-                    } else {
-                        ModernRow(s: s, skin: skin, m: m, t: t, now: now, hovered: hoveredID == s.id)
-                    }
-                }
-                .frame(height: m.rowH)
+                Row(s: s, skin: skin, m: m, t: t, now: now, hovered: hoveredID == s.id, estimate: estimate(s))
+                    .frame(height: m.rowH)
             }
         }
-        .padding(.vertical, m.listInset)
-        .padding(.horizontal, m.retro ? m.px : 0)
         .frame(maxWidth: .infinity)
-        .background {
-            if m.retro {
-                ZStack {
-                    skin.listBG
-                    Bevel(light: skin.bevelLight, dark: skin.bevelDark, width: m.px, sunken: true)
-                }
-            }
-        }
     }
 
-    @ViewBuilder private var footer: some View {
-        let px = m.px
-        if m.retro {
-            let (sf, ss) = pixelSpec(skin.subStyle)
-            HStack(spacing: 4 * px) {
-                ZStack {
-                    skin.listBG
-                    Visualizer(t: t, active: working > 0, colors: skin.visColors, px: px).padding(3 * px)
-                    Bevel(light: skin.bevelLight, dark: skin.bevelDark, width: px, sunken: true)
+    private var footer: some View {
+        HStack(spacing: 6) {
+            if blocked {
+                Button(action: onAllow) {
+                    Label("Allow Terminal access", systemImage: "lock.open")
+                        .font(.system(size: 11 * m.fs, weight: .semibold))
+                        .foregroundStyle(skin.status.approval)
                 }
-                .frame(width: 84 * px)
-                ZStack(alignment: .trailing) {
-                    skin.listBG
-                    if blocked {
-                        Button(action: onAllow) {
-                            PixelLabel(text: "ALLOW TERMINAL ACCESS ›", font: sf, size: ss, color: skin.status.approval, px: px)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 5 * px)
-                    } else {
-                        PixelLabel(text: "\(working) RUN   \(needs) NEED YOU", font: sf, size: ss,
-                                   color: needs > 0 ? skin.status.approval : skin.text, px: px)
-                            .padding(.trailing, 5 * px)
-                    }
-                    Bevel(light: skin.bevelLight, dark: skin.bevelDark, width: px, sunken: true)
-                }
+                .buttonStyle(.plain)
+            } else {
+                Text(summary).font(.system(size: 11 * m.fs, weight: .medium)).foregroundStyle(skin.subText)
             }
-            .padding(.top, 3 * px)
-        } else {
-            HStack(spacing: 6) {
-                if blocked {
-                    Button(action: onAllow) {
-                        Label("Allow Terminal access", systemImage: "lock.open")
-                            .font(.system(size: 11 * m.fs, weight: .semibold))
-                            .foregroundStyle(skin.status.approval)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Text(summary).font(.system(size: 11 * m.fs, weight: .medium)).foregroundStyle(skin.subText)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 8 * m.fs)
+            Spacer()
         }
+        .padding(.horizontal, 8 * m.fs)
     }
 
     private var summary: String {
@@ -401,82 +297,45 @@ struct PeekTab: View {
     @ViewBuilder private var tab: some View {
         let c = skin.status.color(s.status)
         let p = pulse(t, s)
-        if m.retro {
-            let px = m.px
-            let (nf, ns) = pixelSpec(skin.nameStyle)
-            let (sf, ss) = pixelSpec(skin.subStyle)
-            let inner = m.peekW - m.peekSway - 26 * px
-            let tagW = (PixelFonts.shared.width(s.status.tag, sf, ss) + 5) * px
-            ZStack {
-                FrameBackground(skin: skin, m: m)
-                HStack(spacing: 5 * px) {
-                    StatusIcon(status: s.status, color: c, t: t, m: m)
-                    VStack(alignment: .leading, spacing: 2 * px) {
-                        PixelLabel(text: s.name, font: nf, size: ns, color: c, px: px, maxWidth: inner, wave: skin.wave ? t : nil)
-                        HStack(spacing: 4 * px) {
-                            PixelLabel(text: s.status.tag, font: sf, size: ss, color: c, px: px)
-                            PixelLabel(text: subText(s), font: sf, size: ss, color: skin.subText, px: px, maxWidth: inner - tagW)
-                        }
-                    }
-                    Spacer(minLength: 0)
+        let fs = m.fs
+        let shape = UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 0,
+                                           bottomTrailingRadius: 12 * fs, topTrailingRadius: 12 * fs, style: .continuous)
+        HStack(spacing: 10 * fs) {
+            StatusIcon(status: s.status, color: c, t: t, m: m)
+            VStack(alignment: .leading, spacing: 3 * fs) {
+                SkinText(text: s.name, style: skin.nameStyle, color: skin.text, m: m,
+                         maxWidth: m.peekW - m.peekSway - 60 * fs, wave: skin.wave ? t : nil)
+                HStack(spacing: 5 * fs) {
+                    Text(s.status.label.uppercased()).font(.system(size: 9 * fs, weight: .bold)).foregroundStyle(c).fixedSize()
+                    Text(subText(s)).font(systemFont(skin.subStyle, fs)).foregroundStyle(skin.subText)
+                        .lineLimit(1).truncationMode(.tail)
                 }
-                .padding(.leading, m.peekSway + 4 * px)
-                .padding(.trailing, 4 * px)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(ZStack { skin.listBG; c.opacity(0.10 + 0.16 * p) })
-                .overlay(Bevel(light: skin.bevelLight, dark: skin.bevelDark, width: px, sunken: true))
-                .padding(3 * px)
             }
-        } else {
-            let fs = m.fs
-            let shape = UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 0,
-                                               bottomTrailingRadius: 12 * fs, topTrailingRadius: 12 * fs, style: .continuous)
-            HStack(spacing: 10 * fs) {
-                StatusIcon(status: s.status, color: c, t: t, m: m)
-                VStack(alignment: .leading, spacing: 3 * fs) {
-                    SkinText(text: s.name, style: skin.nameStyle, color: skin.text, m: m,
-                             maxWidth: m.peekW - m.peekSway - 60 * fs, wave: skin.wave ? t : nil)
-                    HStack(spacing: 5 * fs) {
-                        Text(s.status.label.uppercased()).font(.system(size: 9 * fs, weight: .bold)).foregroundStyle(c).fixedSize()
-                        Text(subText(s)).font(systemFont(skin.subStyle, fs)).foregroundStyle(skin.subText)
-                            .lineLimit(1).truncationMode(.tail)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.leading, m.peekSway + 10 * fs)
-            .padding(.trailing, 10 * fs)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background {
-                ZStack {
-                    if skin.material && !RenderEnv.snapshot { VisualEffect() }
-                    LinearGradient(colors: [skin.frameTop, skin.frameBottom], startPoint: .top, endPoint: .bottom)
-                    c.opacity(0.10 + 0.10 * p)
-                }
-                .clipShape(shape)
-            }
-            .overlay(shape.stroke(c.opacity(0.45 + 0.45 * p), lineWidth: 1.5))
-            .shadow(color: skin.glow ? c.opacity(0.3 + 0.4 * p) : .black.opacity(0.3), radius: skin.glow ? 10 : 4)
+            Spacer(minLength: 0)
         }
+        .padding(.leading, m.peekSway + 10 * fs)
+        .padding(.trailing, 10 * fs)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            ZStack {
+                if skin.material && !RenderEnv.snapshot { VisualEffect() }
+                LinearGradient(colors: [skin.frameTop, skin.frameBottom], startPoint: .top, endPoint: .bottom)
+                c.opacity(0.10 + 0.10 * p)
+            }
+            .clipShape(shape)
+        }
+        .overlay(shape.stroke(c.opacity(0.45 + 0.45 * p), lineWidth: 1.5))
+        .shadow(color: skin.glow ? c.opacity(0.3 + 0.4 * p) : .black.opacity(0.3), radius: skin.glow ? 10 : 4)
     }
 }
 
-/// The × on a hovered peek tab: a beveled pixel button on retro skins, a small round one on modern.
+/// The × on a hovered peek tab.
 struct CloseButton: View {
     let skin: Skin
     let m: Metrics
     let hot: Bool
 
     var body: some View {
-        if m.retro {
-            let px = m.px
-            ZStack {
-                (hot ? skin.frameTop : skin.frameBottom)
-                SpriteView(rows: Sprite.cross, color: skin.titleText, px: px)
-            }
-            .frame(width: 11 * px, height: 11 * px)
-            .overlay(Bevel(light: skin.bevelLight, dark: skin.bevelDark, width: px))
-        } else {
             let fs = m.fs
             ZStack {
                 Circle().fill(skin.frameBottom)
@@ -485,7 +344,6 @@ struct CloseButton: View {
                 Image(systemName: "xmark").font(.system(size: 9 * fs, weight: .bold)).foregroundStyle(skin.text)
             }
             .frame(width: 22 * fs, height: 22 * fs)
-        }
     }
 }
 
@@ -517,8 +375,7 @@ struct PeekStack: View {
     /// except while it's under the mouse or being swiped.
     private func x(_ s: Session) -> CGFloat {
         let v = 0.5 + 0.5 * sin(t * 1.3 + Double(s.number) * 1.1)
-        let x = -m.peekSway * CGFloat(v) * motion.swayWeight(s.id, t) + motion.offset(s.id, t, width: m.peekW)
-        return m.retro ? (x / m.px).rounded() * m.px : x
+        return -m.peekSway * CGFloat(v) * motion.swayWeight(s.id, t) + motion.offset(s.id, t, width: m.peekW)
     }
 }
 
@@ -537,6 +394,7 @@ struct PanelHost: View {
         TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !ui.panelVisible)) { tl in
             PanelBody(sessions: Array(store.sessions.prefix(ui.maxRows)), skin: skin, m: m,
                       t: tl.date.timeIntervalSinceReferenceDate, now: tl.date, hoveredID: ui.hoveredID,
+                      history: prefs.progress ? store.turnLengths : nil,
                       blocked: store.automationBlocked, onMenu: onMenu, onAllow: onAllow)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

@@ -36,22 +36,6 @@ final class ClickHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-/// Menu item that runs a closure.
-final class ActionItem: NSMenuItem {
-    private let handler: () -> Void
-
-    init(_ title: String, checked: Bool = false, _ handler: @escaping () -> Void) {
-        self.handler = handler
-        super.init(title: title, action: #selector(fire), keyEquivalent: "")
-        target = self
-        state = checked ? .on : .off
-    }
-
-    required init(coder: NSCoder) { fatalError("not used") }
-
-    @objc private func fire() { handler() }
-}
-
 /// Owns the two windows: the full panel (slides out when the mouse touches the left edge) and the
 /// peek strip (tabs for sessions that need you, shown while the panel is tucked away).
 @MainActor
@@ -479,12 +463,7 @@ final class DockController {
         }
         if !menu.items.isEmpty { menu.addItem(.separator()) }
         let skins = NSMenu()
-        skins.addItem(NSMenuItem.sectionHeader(title: "Retro"))
-        for s in Skin.all where s.family == .retro {
-            skins.addItem(ActionItem(s.name, checked: prefs.skinID == s.id) { [weak self] in self?.prefs.skinID = s.id })
-        }
-        skins.addItem(NSMenuItem.sectionHeader(title: "Modern"))
-        for s in Skin.all where s.family == .modern {
+        for s in Skin.all {
             skins.addItem(ActionItem(s.name, checked: prefs.skinID == s.id) { [weak self] in self?.prefs.skinID = s.id })
         }
         let skinItem = NSMenuItem(title: "Skin", action: nil, keyEquivalent: "")
@@ -492,40 +471,93 @@ final class DockController {
         menu.addItem(skinItem)
         menu.addItem(ActionItem("Large size", checked: prefs.large) { [weak self] in self?.prefs.large.toggle() })
         menu.addItem(ActionItem("Peek out when Claude needs you", checked: prefs.peek) { [weak self] in self?.prefs.peek.toggle() })
-        menu.addItem(soundMenu("Sound when Claude finishes", \.finishSound))
-        menu.addItem(soundMenu("Sound when Claude needs you", \.askSound))
+        addProgressItems(to: menu)
+        menu.addItem(.separator())
+        addSoundItems(to: menu)
+        menu.addItem(.separator())
         if Bundle.main.bundleIdentifier != nil {
             menu.addItem(ActionItem("Open at login", checked: LoginItem.isEnabled) { LoginItem.set(!LoginItem.isEnabled) })
         }
-        menu.addItem(.separator())
         menu.addItem(ActionItem("Quit Claude Dock") { NSApp.terminate(nil) })
         let p = win.convertPoint(fromScreen: NSEvent.mouseLocation)
         menu.popUp(positioning: nil, at: view.convert(p, from: nil), in: view)
     }
 
-    /// Off, your own sounds (~/Library/Sounds), macOS's alert sounds. Picking one plays it.
+    /// The progress bar on working rows, and whether to ask Claude for its own step counts.
+    private func addProgressItems(to menu: NSMenu) {
+        let show = ActionItem("Show progress while Claude works", checked: prefs.progress) { [weak self] in self?.prefs.progress.toggle() }
+        show.toolTip = "A bar and a rough time left on each working session, from how long your past turns took "
+            + "(or from Claude's own step count, below)."
+        menu.addItem(show)
+        let steps = ActionItem("Ask Claude to report its steps", checked: prefs.claudeReportsSteps) { [weak self] in
+            self?.prefs.claudeReportsSteps.toggle()
+        }
+        steps.toolTip = "Adds a short note (about 100 tokens) to each new Claude session asking it to start its "
+            + "messages with a step count like \u{23F1} 2/5, which makes the bar follow Claude's own plan. Sessions "
+            + "already open pick it up after /clear or a restart. Scripted claude -p runs are left alone."
+        steps.indentationLevel = 1
+        if !prefs.progress {
+            menu.autoenablesItems = false
+            steps.isEnabled = false
+        }
+        menu.addItem(steps)
+    }
+
+    /// Sounds: which one for a finish and which for an ask, how loud, and whether the tab you're on makes any.
+    private func addSoundItems(to menu: NSMenu) {
+        menu.addItem(.sectionHeader(title: "Sounds"))
+        menu.addItem(soundMenu("When Claude finishes", \.finishSound))
+        menu.addItem(soundMenu("When Claude needs you", \.askSound))
+
+        let volume = NSMenuItem()
+        let sample = prefs.finishSound.isEmpty ? prefs.askSound : prefs.finishSound
+        volume.view = VolumeSliderView(value: prefs.soundVolume, enabled: !sample.isEmpty) { [weak self] v in
+            guard let self else { return }
+            self.prefs.soundVolume = v
+            Sounds.play(sample, volume: v)
+        }
+        volume.toolTip = "Volume of Claude Dock's sounds, as a share of your Mac's volume."
+        menu.addItem(volume)
+
+        let addOwn = ActionItem("Add your own sounds…") { Sounds.revealUserFolder() }
+        addOwn.toolTip = "Opens ~/Library/Sounds. Sound files you put there (.aiff, .wav, .mp3, .m4a) show up "
+            + "under Yours in both sound menus."
+        menu.addItem(addOwn)
+
+        let away = ActionItem("Only for tabs you're not looking at", checked: prefs.soundOnlyWhenAway) { [weak self] in
+            self?.prefs.soundOnlyWhenAway.toggle()
+        }
+        away.toolTip = "Like the peek tabs: no sound from the Terminal tab that's in front of you. "
+            + "Turn off to hear every finish and every question, wherever you are."
+        menu.addItem(away)
+    }
+
+    /// Off, your own sounds (~/Library/Sounds), macOS's alert sounds. Choosing one plays it; its ▶ plays
+    /// it without choosing it.
     private func soundMenu(_ title: String, _ key: ReferenceWritableKeyPath<Prefs, String>) -> NSMenuItem {
         let sub = NSMenu()
         let current = prefs[keyPath: key]
-        sub.addItem(ActionItem("Off", checked: current.isEmpty) { [weak self] in self?.prefs[keyPath: key] = "" })
+        func row(_ name: String, label: String) -> NSMenuItem {
+            let item = NSMenuItem()
+            item.view = SoundRowView(title: label, checked: current == name, onChoose: { [weak self] in
+                guard let self else { return }
+                self.prefs[keyPath: key] = name
+                Sounds.play(name, volume: self.prefs.soundVolume)
+            }, onPreview: name.isEmpty ? nil : { [weak self] in
+                Sounds.play(name, volume: self?.prefs.soundVolume ?? 1)
+            })
+            return item
+        }
+        sub.addItem(row("", label: "Off"))
         func add(_ header: String, _ names: [String]) {
             guard !names.isEmpty else { return }
             sub.addItem(.separator())
             sub.addItem(.sectionHeader(title: header))
-            for n in names {
-                sub.addItem(ActionItem(n, checked: current == n) { [weak self] in
-                    self?.prefs[keyPath: key] = n
-                    Sounds.play(n)
-                })
-            }
+            for n in names { sub.addItem(row(n, label: n)) }
         }
         let yours = Sounds.names(in: Sounds.userFolder)
         add("Yours", yours)
         add("macOS", Sounds.names(in: Sounds.systemFolder).filter { !yours.contains($0) })
-        sub.addItem(.separator())
-        let addOwn = ActionItem("Add your own…") { Sounds.revealUserFolder() }
-        addOwn.toolTip = "Opens ~/Library/Sounds. Sound files you put there (.aiff, .wav, .mp3, .m4a) show up in this menu."
-        sub.addItem(addOwn)
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.submenu = sub
         return item

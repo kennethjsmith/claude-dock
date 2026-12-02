@@ -1,10 +1,12 @@
 import AppKit
+import Combine
 import ServiceManagement
 
 let arguments = CommandLine.arguments
 
 if let i = arguments.firstIndex(of: "--snapshot"), i + 1 < arguments.count {
-    MainActor.assumeIsolated { DevModes.snapshot(dir: arguments[i + 1], large: arguments.contains("--large")) }
+    MainActor.assumeIsolated { DevModes.snapshot(dir: arguments[i + 1], large: arguments.contains("--large"),
+                                                 wallpaper: arguments.firstIndex(of: "--wallpaper").flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil }) }
     exit(0)
 }
 if let i = arguments.firstIndex(of: "--focus"), i + 1 < arguments.count {
@@ -33,6 +35,7 @@ if let i = arguments.firstIndex(of: "--dump") {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var store: SessionStore?
     private var controller: DockController?
+    private var bag = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let id = Bundle.main.bundleIdentifier,
@@ -41,11 +44,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         EventLog.cleanup()
-        let store = SessionStore()
+        let store = SessionStore(history: TurnHistory(file: Paths.turnHistory))
         let controller = DockController(store: store, prefs: Prefs.shared)
+        let prefs = Prefs.shared
         store.onCue = { cue in
-            Sounds.play(cue == .needsYou ? Prefs.shared.askSound : Prefs.shared.finishSound)
+            Sounds.play(cue == .needsYou ? prefs.askSound : prefs.finishSound, volume: prefs.soundVolume)
         }
+        prefs.$soundOnlyWhenAway.sink { store.cuesForViewedTab = !$0 }.store(in: &bag)
+        prefs.$progress.combineLatest(prefs.$claudeReportsSteps).sink { ClaudeNote.sync(on: $0 && $1) }.store(in: &bag)
         store.start()
         controller.start()
         self.store = store

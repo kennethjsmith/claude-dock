@@ -55,8 +55,8 @@ struct PeekTests {
         #expect(!PeekMotion.isFling(dx: -40, samples: [(0.5, -10), (0.6, -40)], now: 1, width: w))   // fast, but a while ago
     }
 
-    @Test(arguments: [false, true]) func peekTabsStackAndHitTest(retro: Bool) {
-        let m = Metrics(skin: retro ? .ampClassic : .glass, large: false)
+    @Test(arguments: [false, true]) func peekTabsStackAndHitTest(large: Bool) {
+        let m = Metrics(skin: .glass, large: large)
         let layout = PeekLayout(m: m)
         let ids = ["a", "b", "c"]
         let mo = PeekMotion()
@@ -84,7 +84,7 @@ struct PeekTests {
     }
 
     @Test func panelHeightAndRowCountAgree() {
-        for skin in [Skin.ampClassic, .glass] {
+        for skin in [Skin.glass, .neon] {
             for large in [false, true] {
                 let m = Metrics(skin: skin, large: large)
                 for n in 1...12 {
@@ -98,14 +98,14 @@ struct PeekTests {
     }
 
     @Test func largeSizeScales() {
-        #expect(Metrics(skin: .ampClassic, large: true).width == 2 * Metrics(skin: .ampClassic, large: false).width)
+        #expect(Metrics(skin: .glass, large: true).width > Metrics(skin: .glass, large: false).width)
         #expect(Metrics(skin: .glass, large: true).rowH > Metrics(skin: .glass, large: false).rowH)
     }
 
     @Test func skins() {
         #expect(Set(Skin.all.map(\.id)).count == Skin.all.count)
-        #expect(Skin.all.contains { $0.family == .retro })
-        #expect(Skin.all.contains { $0.family == .modern })
-        #expect(Skin.byID("no-such-skin").id == Skin.ampClassic.id)
+        #expect(Skin.byID("neon").id == Skin.neon.id)
+        // Unknown ids, including the retired retro skins someone may still have saved, fall back to Glass.
+        for id in ["no-such-skin", "amp-classic", "y2k-chrome", "bondi"] { #expect(Skin.byID(id).id == Skin.glass.id) }
     }
 }

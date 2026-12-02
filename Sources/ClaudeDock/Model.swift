@@ -32,19 +32,6 @@ enum Status: String {
         case .idle: return "Idle"
         }
     }
-
-    /// Short all-caps form for the retro LCD skins.
-    var tag: String {
-        switch self {
-        case .approval: return "APPROVE"
-        case .question: return "QUESTION"
-        case .plan: return "PLAN"
-        case .error: return "ERROR"
-        case .done: return "DONE"
-        case .working: return "RUN"
-        case .idle: return "IDLE"
-        }
-    }
 }
 
 struct Session: Identifiable, Equatable {
@@ -65,6 +52,10 @@ struct Session: Identifiable, Equatable {
     var sinceKnown = true
     /// An ask you swiped away: it stops peeking out, but stays flagged in the panel until it's answered.
     var quiet = false
+    /// While working: when this stretch of work began, for the progress estimate.
+    var turnStart: Date?
+    /// While working: Claude's own "⏱ 2/5" count from this turn, if it gave one.
+    var steps: Steps?
 }
 
 enum Fmt {

@@ -8,11 +8,15 @@ import Combine
 final class SessionStore: ObservableObject {
     @Published private(set) var sessions: [Session] = []
     @Published private(set) var automationBlocked = false
+    /// Your past turn lengths, sorted, for the progress estimates.
+    @Published private(set) var turnLengths: [Double] = []
 
     /// Something just happened that's worth a sound: a turn finished (or failed), or Claude is waiting on you.
     enum Cue { case finished, needsYou }
     /// Called at most once a second, with the most urgent cue of that second.
     var onCue: (@MainActor (Cue) -> Void)?
+    /// False: a session in the tab you're looking at makes no sound (it doesn't peek out either).
+    var cuesForViewedTab = true
 
     /// Sessions that should peek out from the edge: flagged, not dismissed, and not the tab you're looking at.
     var peekSessions: [Session] {
@@ -43,8 +47,11 @@ final class SessionStore: ObservableObject {
         var hooks: [String: HookSession]
         var interrupts: [String: Double]
         var scan: TerminalBridge.ScanResult
+        var steps: [String: Steps] = [:]
+        var turns: [Turn] = []
     }
 
+    private let history: TurnHistory
     private let terminal = TerminalBridge()
     private let log = EventLog()
     private let scanner = ClaudeScanner()
@@ -55,6 +62,12 @@ final class SessionStore: ObservableObject {
     private var firstPass = true
     /// The last dismissal, for "Bring back": which tabs, and the status event each one was showing.
     private var lastDismissed: [(tty: String, ts: Double)] = []
+
+    /// history: where past turn lengths are kept. The default keeps them in memory only.
+    init(history: TurnHistory = TurnHistory(file: nil)) {
+        self.history = history
+        turnLengths = history.sorted
+    }
 
     func start() {
         tick()
@@ -136,11 +149,15 @@ final class SessionStore: ObservableObject {
             log.poll()
             let hooks = log.latestByTTY()
             var interrupts: [String: Double] = [:]
+            var steps: [String: Steps] = [:]
             for (tty, h) in hooks where ttys[tty] != nil && (h.pending != nil || h.activity == .working) {
-                if let path = h.transcript, let ts = TranscriptCheck.lastInterrupt(path: path) { interrupts[tty] = ts }
+                guard let path = h.transcript else { continue }
+                let tail = TranscriptCheck.tail(path: path)
+                interrupts[tty] = tail.interrupt
+                steps[tty] = tail.steps
             }
             let scan = running && !ttys.isEmpty ? terminal.scan() : TerminalBridge.ScanResult(tabs: [], error: nil)
-            let snap = Snap(ttys: ttys, hooks: hooks, interrupts: interrupts, scan: scan)
+            let snap = Snap(ttys: ttys, hooks: hooks, interrupts: interrupts, scan: scan, steps: steps, turns: log.takeTurns())
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self.merge(snap, terminalFront: front)
@@ -156,6 +173,7 @@ final class SessionStore: ObservableObject {
 
     func merge(_ s: Snap, terminalFront: Bool, now: Date = Date()) {
         automationBlocked = s.scan.error == TerminalBridge.notAuthorized
+        if history.add(s.turns) { turnLengths = history.sorted }
         let tabByTTY = Dictionary(s.scan.tabs.map { ($0.tty, $0) }, uniquingKeysWith: { a, _ in a })
         let order = s.ttys.keys.sorted { a, b in
             let ta = tabByTTY[a], tb = tabByTTY[b]
@@ -233,6 +251,7 @@ final class SessionStore: ObservableObject {
                 (st, detail) = (.idle, "You said no")
             }
 
+            let viewed = terminalFront && (tab?.frontmost ?? false) && (tab?.selected ?? false)
             let changed = st != tr.status || (st.wantsAttention && (ts ?? 0) != tr.statusTS)
             if changed {
                 let before = tr.status
@@ -247,13 +266,12 @@ final class SessionStore: ObservableObject {
                     let echo = !st.isAsk && before.wantsAttention && !before.isAsk
                         && tr.cuedAt.map { now.timeIntervalSince($0) < 5 } == true
                     if !echo {
-                        cue = st.isAsk ? .needsYou : cue ?? .finished
                         tr.cuedAt = now
+                        if cuesForViewedTab || !viewed { cue = st.isAsk ? .needsYou : cue ?? .finished }
                     }
                 }
             }
 
-            let viewed = terminalFront && (tab?.frontmost ?? false) && (tab?.selected ?? false)
             if viewed {
                 if tr.viewedSince == nil { tr.viewedSince = now }
             } else {
@@ -262,11 +280,16 @@ final class SessionStore: ObservableObject {
             if let vs = tr.viewedSince, now.timeIntervalSince(max(vs, tr.since)) >= 0.9 { tr.seen = true }
 
             let needs = st.isAsk || (st.wantsAttention && !tr.seen)
+            var turnStart: Date?
+            if st == .working {
+                turnStart = hook?.turnStart.map { Date(timeIntervalSince1970: $0) } ?? (tr.sinceKnown ? tr.since : nil)
+            }
+            let steps = turnStart.flatMap { start in s.steps[tty].flatMap { $0.at >= start.timeIntervalSince1970 - 1 ? $0 : nil } }
             let name = Self.pickName(tab.map { TitleGlyph.strip($0.title) } ?? "", hook, tty)
             let shown = st == .done || st == .idle ? Fmt.firstLine(detail) : Fmt.singleLine(detail)
             out.append(Session(tty: tty, number: out.count + 1, name: name, status: st, detail: shown,
                                since: tr.since, needsYou: needs, isViewed: viewed, hooked: hook != nil,
-                               sinceKnown: tr.sinceKnown, quiet: tr.quiet && st.isAsk))
+                               sinceKnown: tr.sinceKnown, quiet: tr.quiet && st.isAsk, turnStart: turnStart, steps: steps))
             tracks[tty] = tr
         }
         tracks = tracks.filter { s.ttys[$0.key] != nil }

@@ -36,16 +36,35 @@ panel until you answer it, and the next thing that needs you peeks out again. If
 by mistake, right-click and choose **Bring back**. **Dismiss all** is in the same menu.
 
 **Sounds:** a sound plays when a turn finishes (or fails) and another when Claude needs you, at most one
-a second. Pick them, or turn them off, under **Sound when Claude finishes** and **Sound when Claude needs
-you**; choosing one plays it. The list has macOS's alert sounds plus any sound file you put in
-`~/Library/Sounds` (.aiff, .wav, .mp3, .m4a); **Add your own…** opens that folder.
+a second. They're under **Sounds** in the menu. Pick each one, or turn it off, under **When Claude
+finishes** and **When Claude needs you**; choosing one plays it and closes the menu, and the ▶ at the end
+of each row plays it without choosing it, so you can try a few. The list has macOS's alert sounds plus any
+sound file you put in `~/Library/Sounds` (.aiff, .wav, .mp3, .m4a); **Add your own sounds…**, under the
+slider, opens that folder.
+The slider sets their volume, as a share of your Mac's volume, and plays a sample when you let go.
+**Only for tabs you're not looking at** (on at first) works like the peek tabs: the Terminal tab in front
+of you makes no sound, since you can see it. Turn it off to hear every one. Sounds go to whatever output
+macOS is using. When nothing else is playing, a sound starts about a second late: some speakers (USB ones
+especially) stay muted for the first half second of audio, which would swallow a short sound whole.
+
+**Progress:** a working session shows a thin bar along the bottom of its row and a rough time left, like
+`~3m left`. Nothing can know when a turn will end, so this compares the turn with your past ones (the last
+500 are kept). The bar is half full once the turn has run as long as your typical turn, fills further as
+it outlasts more of them, and never fills completely. The time left is how much longer your past turns
+of at least this length went on. A turn longer than nearly all of yours says **running long**. It
+starts showing once eight turns have finished.
+
+**Ask Claude to report its steps** (off at first) makes the bar follow Claude's own plan. A hook gives each
+new Claude session a short note (about 100 tokens) asking it to start its messages with a count like
+`⏱ 2/5` when a request will take more than a minute. The row then shows `2/5 · ~3m`, timed by how fast the
+finished steps went, and the bar is drawn brighter than a guess from history. You'll see the `⏱` lines in
+your chats. Sessions already open get the note after `/clear` or a restart. Scripted runs (`claude -p`, or
+a program driving claude) never get it, so their output stays clean.
 
 Right-click the panel (or use the ≡ / ⋯ button) for **Skin**, **Large size**, **Peek out when Claude needs you**,
-the two sounds, **Open at login**, and **Quit**.
+the progress and sound settings, **Open at login**, and **Quit**.
 
-Skins: retro **Amp Classic**, **Y2K Chrome**, **Bondi Blue** (beveled frames, LCD lists, pixel fonts, a
-spectrum visualizer that dances while anything is working); modern **Glass**, **Midnight**, **Daylight**,
-**Neon**.
+Skins: **Glass**, **Midnight**, **Daylight**, **Neon**.
 
 ## Install
 
@@ -88,13 +107,15 @@ with a designated requirement of just its bundle id, so the Terminal permission 
 Nothing leaves your Mac. Each hook event appends one line to
 `~/Library/Application Support/Claude Dock/events/<session>.jsonl`: the event type, the tool and a short
 summary of its input (a Bash command, a file name, a search pattern), the start of your prompt, and the
-start of Claude's last message. The app deletes files older than three days.
+start of Claude's last message. The app deletes files older than three days. For the progress estimate
+it keeps the start time and length of your last 500 turns in `turns.json` in the same folder.
 
 ## How it knows
 
 Three sources, merged once a second (`SessionStore.swift`):
 
-1. **Hooks** (`claude-dock-hook`, all `async` so they never slow Claude down). This is the only way to
+1. **Hooks** (`claude-dock-hook`, all `async` so they never slow Claude down, except a quick one at
+   session start that hands Claude the step-count note, and only while that option is on). This is the only way to
    tell an approval from a question from "done", and it carries the details (tool, command, Claude's last
    message, error type). Hooks have no terminal of their own, so the hook walks up the process tree to the
    `claude` process and records its tty, which is how events get matched to Terminal tabs.
@@ -102,8 +123,10 @@ Three sources, merged once a second (`SessionStore.swift`):
    title when idle *and while a permission dialog is up*, and a spinner (◐ ◑) while working. So "approval
    pending, then the title spins again" means you approved it. This also covers sessions that started
    before the hooks were installed.
-3. **The transcript tail**, for the two things no hook reports: you rejected a permission
-   (`"toolDenialKind"`) or pressed Esc (`[Request interrupted by user`).
+3. **The transcript tail**, for what no hook reports: you rejected a permission (`"toolDenialKind"`),
+   pressed Esc (`[Request interrupted by user`), or Claude wrote a `⏱ 2/5` step count. Only a `⏱` at the
+   start of a line in Claude's own messages counts; the transcript also holds copies of messages sent to
+   the API, and subagents' messages, which don't.
 
 Without the hooks (for example where managed settings don't allow them) it still lists every session and
 shows working and done from the tab titles, but can't tell an approval from a question.
@@ -134,6 +157,7 @@ scripts/tests.sh --filter SessionStore
 .build/debug/ClaudeDock --dump 5             # print what detection sees, once a second
 .build/debug/ClaudeDock --snapshot <dir>     # render every skin (panel + peek tabs) to PNGs
 .build/debug/ClaudeDock --snapshot <dir> --large
+.build/debug/ClaudeDock --snapshot <dir> --wallpaper <image>   # with that picture behind, for screenshots
 .build/debug/ClaudeDock --focus /dev/ttys003 # bring that tab forward
 .build/debug/ClaudeDock --swipe-test         # its own dock: fakes drags, swipes and × clicks on
                                              # whatever starts peeking, prints what's left each time
@@ -144,27 +168,29 @@ scripts/tests.sh --filter SessionStore
 cover the hook's summaries, the event state machine, how hooks, tab titles and transcripts merge into
 one status (including what's flagged, what peeks and what makes a sound), dismissing and bringing back,
 tab-title parsing, text formatting, the peek tabs' animation and gestures, panel and peek layout, process
-detection, and `install-hooks.py` (run against a throwaway home folder).
+detection and command lines, the progress estimate (step counts, turn history, the bar and the time left),
+who gets the step-count note, the sound menu's ▶, and `install-hooks.py` (run against a throwaway home folder).
 
 ## Files
 
 - `Sources/ClaudeProcess/`: finding claude processes and their terminals (used by the app and the hook)
 - `Sources/ClaudeDockHook/`: the hook (`HookLine.swift`: stdin JSON → one summarized line)
 - `Sources/ClaudeDock/EventLog.swift`: reads event files; per-session state machine
-- `Sources/ClaudeDock/TranscriptCheck.swift`: spots rejections and Esc in the transcript
+- `Sources/ClaudeDock/TranscriptCheck.swift`: spots rejections, Esc and step counts in the transcript
+- `Sources/ClaudeDock/Progress.swift`: step counts, turn history, the estimate, the note for Claude
 - `Sources/ClaudeDock/TerminalBridge.swift`: Apple Events to Terminal
 - `Sources/ClaudeDock/SessionStore.swift`: merges it all; attention/seen logic; sound cues
 - `Sources/ClaudeDock/DockController.swift`: windows, edge reveal, peek strip, clicks, swipes, menu
 - `Sources/ClaudeDock/PeekMotion.swift`: peek tab animation timing, gesture thresholds and layout
 - `Sources/ClaudeDock/Sounds.swift`: the sound list and playback
-- `Sources/ClaudeDock/PanelView.swift`, `Pixel.swift`, `Skins.swift`: the looks
+- `Sources/ClaudeDock/MenuViews.swift`: the menu's volume slider and sound rows
+- `Sources/ClaudeDock/PanelView.swift`, `Skins.swift`: the looks
 - `Tests/ClaudeDockTests/`: the tests
 - `scripts/build.sh`, `scripts/tests.sh`, `scripts/install-hooks.py`, `Install.command`, `Uninstall.command`
 
 ## Later
 
-Other screen edges · loading classic `.wsz` skin files (their playlist-window bitmaps and colors map onto
-this panel) · a global hotkey · focusing sessions in other terminal apps.
+Other screen edges · a global hotkey · focusing sessions in other terminal apps.
 
 ## License
 
