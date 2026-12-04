@@ -30,13 +30,6 @@ let summary = HookLine.make(event, ts: Date().timeIntervalSince1970, tty: term.t
 guard var line = try? JSONSerialization.data(withJSONObject: summary) else { exit(0) }
 line.append(0x0A)
 
-let dir = support.appendingPathComponent("events", isDirectory: true)
-try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-let file = dir.appendingPathComponent(HookLine.fileName(summary["session_id"] as? String ?? "unknown")).path
-let fd = open(file, O_WRONLY | O_APPEND | O_CREAT, 0o644)
-if fd >= 0 {
-    // One write() of a short line with O_APPEND, so concurrent hooks don't interleave.
-    _ = line.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
-    close(fd)
-}
+HookLine.append(line, to: HookLine.fileName(summary["session_id"] as? String ?? "unknown"),
+                in: support.appendingPathComponent("events", isDirectory: true))
 exit(0)

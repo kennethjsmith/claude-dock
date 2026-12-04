@@ -21,6 +21,26 @@ struct HookTests {
         #expect(HookLine.summarize("Mystery", nil) == "")
     }
 
+    @Test func eventFilesAreForThisUserOnly() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("claude-dock-test-\(UUID().uuidString)/events")
+        defer { try? fm.removeItem(at: dir.deletingLastPathComponent()) }
+        func mode(_ url: URL) throws -> Int { (try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int) ?? -1 }
+        let file = dir.appendingPathComponent("abc.jsonl")
+
+        HookLine.append(Data("one\n".utf8), to: "abc.jsonl", in: dir)
+        #expect(try mode(dir) == 0o700)
+        #expect(try mode(file) == 0o600)
+
+        // Files and folders from before, readable by everyone, are tightened by the next event.
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        HookLine.append(Data("two\n".utf8), to: "abc.jsonl", in: dir)
+        #expect(try mode(dir) == 0o700)
+        #expect(try mode(file) == 0o600)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "one\ntwo\n")
+    }
+
     @Test func clipping() {
         #expect(HookLine.clip("  hello  ", 10) == "hello")
         #expect(HookLine.clip("abcdef", 3) == "abc…")

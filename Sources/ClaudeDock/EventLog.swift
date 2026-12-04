@@ -218,7 +218,8 @@ final class EventLog: @unchecked Sendable {
     /// Drop event files nobody has touched in three days.
     static func cleanup() {
         let fm = FileManager.default
-        try? fm.createDirectory(at: Paths.events, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: Paths.events, withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
         guard let names = try? fm.contentsOfDirectory(atPath: Paths.events.path) else { return }
         let cutoff = Date().addingTimeInterval(-3 * 86400)
         for name in names {

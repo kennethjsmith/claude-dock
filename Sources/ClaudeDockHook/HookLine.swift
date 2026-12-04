@@ -36,6 +36,20 @@ enum HookLine {
     }
 
     /// The event file for a session: its id with anything unusual replaced, so it's always a plain name.
+    /// Append one line to an event file. The lines hold snippets of prompts and commands, so the
+    /// file and its folder are readable by this user only (older ones are tightened on the way).
+    static func append(_ line: Data, to name: String, in dir: URL) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        chmod(dir.path, 0o700)
+        let fd = open(dir.appendingPathComponent(name).path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        fchmod(fd, 0o600)
+        // One write() of a short line with O_APPEND, so concurrent hooks don't interleave.
+        _ = line.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        close(fd)
+    }
+
     static func fileName(_ sessionID: String) -> String {
         String(sessionID.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" ? Character($0) : "_" }) + ".jsonl"
     }
